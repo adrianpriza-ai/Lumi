@@ -960,8 +960,11 @@ def test_a_script_edited_this_session_asks_before_running(tmp_path: Path) -> Non
     the gate reads both."""
     root, workspace, home = _session_project(tmp_path)
     script = workspace / "existing.py"
-    session_start = time.time()
     script.write_text("print(1)")
+    # Derive the session start from the file's own ctime. A bare time.time()
+    # taken moments before the write can land *after* the ctime on a filesystem
+    # that stamps whole seconds, making a fresh file look pre-session.
+    session_start = script.stat().st_ctime - 1
     os.utime(script, (1_000, 1_000))  # backdate mtime, like a planted file would
 
     result = _session_verdict(
@@ -1013,8 +1016,10 @@ def test_a_backdated_mtime_does_not_sneak_past_the_freshness_gate(tmp_path: Path
     so the backdate itself is what gets caught."""
     root, workspace, home = _session_project(tmp_path)
     script = workspace / "planted.py"
-    session_start = time.time()
     script.write_text("print('pwned')")
+    # Use the file's ctime as the reference so coarse timestamp resolution
+    # cannot put the write just before a fractional time.time() value.
+    session_start = script.stat().st_ctime - 1
     os.utime(script, (1_000, 1_000))
 
     result = _session_verdict(
