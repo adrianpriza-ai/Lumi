@@ -73,6 +73,7 @@ class LLMClient(abc.ABC):
         *,
         tools: list[dict[str, Any]] | None = None,
         on_delta: Callable[[str, str], Awaitable[None]] | None = None,
+        security_mode: str | None = None,
     ) -> LLMReply:
         """One round trip. *messages* is the OpenAI chat-completions format.
 
@@ -92,6 +93,14 @@ class LLMClient(abc.ABC):
 
         Without a callback nothing streams: the reply arrives whole, which is
         what every caller without a live channel gets.
+
+        *security_mode* is an optional advisory parameter: the caller hands
+        back the sanitization mode that got this conversation past an earlier
+        security rejection (see
+        :attr:`lumi.llm.openai_compat.SanitizedReply.security_sanitization_mode`),
+        so an adapter that sanitizes can lead with that payload instead of
+        re-running its fallback ladder. Implementations that do not sanitize
+        accept and ignore it.
         """
 
     def describe(self) -> str:

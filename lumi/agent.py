@@ -23,6 +23,7 @@ and picks the conversation back up.
 
 from __future__ import annotations
 
+import inspect
 import os
 import time
 import uuid
@@ -1147,14 +1148,14 @@ class Agent:
                 self.history.append(conv.chat_id, "user", note, session=conv.session)
                 await self._step(hooks, "wrap_up")
 
-            # The stored sanitization mode is an OpenAICompatClient extension,
-            # so it rides the call only when one is stored: other LLMClient
-            # implementations — and the scripted clients in the tests — keep
-            # the plain signature, and an unset mode means there is nothing to
+            # The stored sanitization mode rides the call only when one is
+            # stored AND the client accepts it: the parameter is part of the
+            # LLMClient contract now, but a client predating it keeps the
+            # plain signature, and an unset mode means there is nothing to
             # remember anyway.
             sticky = (
                 {"security_mode": conv.security_sanitization_mode}
-                if conv.security_sanitization_mode
+                if conv.security_sanitization_mode and _accepts_security_mode(client)
                 else {}
             )
             try:
@@ -1742,6 +1743,24 @@ def _delta_sink(
             delivered["text"] = True
 
     return on_delta, lambda: delivered["text"]
+
+
+def _accepts_security_mode(client: Any) -> bool:
+    """Whether *client*'s ``complete`` can receive the sticky sanitization mode.
+
+    The parameter is part of :class:`LLMClient`'s contract now, but the caller
+    may have wired any client — including one written before the parameter
+    existed, which would die on the kwarg with a raw TypeError. Duck-type the
+    signature instead of catching TypeError around the call, which would also
+    mask errors raised inside ``complete`` itself.
+    """
+    try:
+        parameters = inspect.signature(client.complete).parameters
+    except (TypeError, ValueError):  # not introspectable — treat as pre-contract
+        return False
+    return "security_mode" in parameters or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()
+    )
 
 
 __all__ = [

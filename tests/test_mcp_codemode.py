@@ -1059,6 +1059,43 @@ def test_url_targets_finds_a_protocol_relative_url_with_userinfo() -> None:
     ]
 
 
+def test_url_targets_finds_a_protocol_relative_url_with_double_at_userinfo() -> None:
+    """``//u@@169.254.169.254/`` names the metadata endpoint too. A userinfo
+    group that excludes ``@`` leaves the string with no reading at all — the
+    leftover ``@`` or ``u@@`` never starts a host shape — so the URL went
+    undetected, while ``urlsplit`` (and a WHATWG fetcher with it) resolves the
+    host after the last ``@``. The same holds for ``localhost`` and an IPv6
+    literal; the plain ``user:pass@`` spelling is unchanged."""
+    arguments = {
+        "target": "//u@@169.254.169.254/latest/meta-data/",
+        "loopback": "//u@@localhost/admin",
+        "ipv6": "//u@@[::1]/admin",
+        "plain": "//user:pass@host.example/page",
+        "prose": "see //admin@@169.254.169.254/latest/meta-data/ for details",
+    }
+
+    assert _url_targets(arguments) == [
+        "//u@@169.254.169.254/latest/meta-data/",
+        "//u@@localhost/admin",
+        "//u@@[::1]/admin",
+        "//user:pass@host.example/page",
+        "//admin@@169.254.169.254/latest/meta-data/",
+    ]
+
+
+def test_url_targets_still_ignores_double_slash_path_text() -> None:
+    """Widening the userinfo group must not turn ordinary text into a URL:
+    ``a//b``-shaped strings still carry no host shape, so they stay data."""
+    arguments = {
+        "body": "a//b",
+        "note": "see//notes//here",
+        "mixed": "x//y@z//more",
+        "path": "/var/log/app.log",
+    }
+
+    assert _url_targets(arguments) == []
+
+
 async def test_execute_turns_a_server_error_into_a_catchable_toolerror(config) -> None:
     build, calls = tool_of((spec(), issue_tool()))
     tool = build(config)

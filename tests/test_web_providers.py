@@ -2421,9 +2421,8 @@ async def test_you_search_omits_a_window_no_bucket_can_contain(tmp_path) -> None
 
 
 async def test_you_search_does_not_route_to_a_research_tool(tmp_path) -> None:
-    """The fallback matches whole words, not substrings: a tool called
-    ``research`` contains "search" only as a substring and must not receive
-    the whole query."""
+    """The fallback matches name parts by prefix: a tool called ``research``
+    carries "search" only on the end, so it must not receive the whole query."""
     provider = YouProvider(YouConfig(), tmp_path)
     client = FakeYouClient(
         tools=[DiscoveredTool("research", "", {"query": {"type": "string"}})], reply="{}"
@@ -2437,9 +2436,25 @@ async def test_you_search_does_not_route_to_a_research_tool(tmp_path) -> None:
     assert client.calls == []
 
 
+async def test_you_search_routes_to_a_websearch_tool_by_exact_name(tmp_path) -> None:
+    """``websearch`` carries "search" as a suffix, exactly like ``research``:
+    prefix matching cannot tell such compounds apart, so the joined-up name
+    wins only as an exact entry in ``SEARCH_TOOLS``."""
+    provider = YouProvider(YouConfig(), tmp_path)
+    client = FakeYouClient(
+        tools=[DiscoveredTool("websearch", "", {"query": {"type": "string"}})], reply="{}"
+    )
+    provider.client = client
+
+    result = await provider.search("cats", 5)
+
+    assert result.ok
+    assert client.calls == [{"query": "cats"}]
+
+
 async def test_you_search_still_finds_a_web_search_tool_by_word(tmp_path) -> None:
-    """Underscored names keep working once matching is by whole word:
-    ``web_search`` carries "search" as a token, so it wins the slot."""
+    """Underscored names keep working under prefix matching: ``web_search``
+    carries "search" as a part, and exact matches are prefix matches too."""
     provider = YouProvider(YouConfig(), tmp_path)
     client = FakeYouClient(
         tools=[DiscoveredTool("web_search", "", {"query": {"type": "string"}})], reply="{}"
@@ -2452,17 +2467,32 @@ async def test_you_search_still_finds_a_web_search_tool_by_word(tmp_path) -> Non
     assert client.calls == [{"query": "cats"}]
 
 
-async def test_you_fetch_does_not_route_to_an_extractor_tool(tmp_path) -> None:
-    """The same whole-word rule for page reads: ``extractor`` is not
-    ``extract``, so the whole URL is never handed to it."""
+async def test_you_fetch_routes_to_an_extractor_tool_by_prefix(tmp_path) -> None:
+    """``extractor`` is a page read even though it is not literally ``extract``:
+    whole-word matching missed it; prefix-matching the parts hands it the URL."""
     provider = YouProvider(YouConfig(), tmp_path)
-    client = FakeYouClient(tools=[DiscoveredTool("extractor", "", {"url": {"type": "string"}})])
+    client = FakeYouClient(
+        tools=[DiscoveredTool("extractor", "", {"url": {"type": "string"}})],
+        reply=json.dumps({"url": "https://example.com", "markdown": "body"}),
+    )
     provider.client = client
 
     page = await provider.fetch("https://example.com")
 
-    assert page.markdown == "you.com advertises no fetch tool"
-    assert client.calls == []
+    assert client.calls == [{"url": "https://example.com"}]
+    assert page.url == "https://example.com"
+
+
+async def test_you_fetch_finds_a_web_fetcher_tool_by_prefix(tmp_path) -> None:
+    """``web_fetcher`` splits into "web" and "fetcher"; the "fetcher" part
+    prefix-matches "fetch", so the whole URL still gets handed over."""
+    provider = YouProvider(YouConfig(), tmp_path)
+    client = FakeYouClient(tools=[DiscoveredTool("web_fetcher", "", {"url": {"type": "string"}})])
+    provider.client = client
+
+    await provider.fetch("https://example.com")
+
+    assert client.calls == [{"url": "https://example.com"}]
 
 
 def test_you_freshness_maps_buckets_and_iso_date_ranges() -> None:

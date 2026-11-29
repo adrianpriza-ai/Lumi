@@ -62,6 +62,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ...paths import is_within, project_root
 from ...util.env import scrubbed_env
 from ...util.log import get_logger
 
@@ -494,7 +495,7 @@ _emit = types.FunctionType(
 _API_GLOBALS["_emit"] = _emit
 
 
-def _make_rpc(_readline, _loads, _dumps, _cap):
+def _make_rpc(_readline, _loads, _dumps, _out, _cap):
     # Set once the parent says the budget is spent; every later call then
     # raises here instead of sending a request the parent can only refuse.
     spent = [False]
@@ -513,7 +514,10 @@ def _make_rpc(_readline, _loads, _dumps, _cap):
             # The parent refuses an oversized frame by failing the whole run;
             # raising here costs the script one call, not the run.
             raise ToolError("the tool call arguments were too large to send to the host")
-        _emit({"call": {"server": server, "tool": tool, "arguments": arguments}})
+        # Send the measured bytes, not a re-serialization: `default=repr` runs
+        # again on the way out, and a stateful __repr__ could grow the frame
+        # past the cap this check just cleared.
+        _out(_frame + "\n")
         line = _readline()
         if not line:
             raise ToolError("the host closed the connection")
@@ -528,7 +532,9 @@ def _make_rpc(_readline, _loads, _dumps, _cap):
     return _rpc
 
 
-_rpc_tmpl = _make_rpc(_proto_in.readline, json.loads, json.dumps, config.get("frame_cap", 4_000_000))
+_rpc_tmpl = _make_rpc(
+    _proto_in.readline, json.loads, json.dumps, _out, config.get("frame_cap", 4_000_000)
+)
 _rpc = types.FunctionType(
     _rpc_tmpl.__code__, _API_GLOBALS, "_rpc", None, _rpc_tmpl.__closure__
 )
@@ -971,15 +977,15 @@ def _prefix_of(executable: Path) -> Path:
     return resolved.parent
 
 
-def _mountable_prefix(prefix: Path, runtime_root: Path) -> bool:
+def _mountable_prefix(prefix: Path, runtime_root: Path, project_root: Path) -> bool:
     """Whether *prefix* is a directory the sandbox may bind-mount read-only.
 
     True for an install prefix under ``/usr`` (already mounted as a whole) and
     for a self-contained runtime tree elsewhere — a pyenv shim directory, a
     distro package under ``/opt``, a CI tool cache. False for anything too
-    broad to expose: the root, a home, a temp or system directory, or a path
-    that is not a directory at all. Fail closed: an unverifiable prefix is not
-    mountable.
+    broad to expose: the root, a home, a temp or system directory, a tree that
+    contains the project, or a path that is not a directory at all. Fail
+    closed: an unverifiable prefix is not mountable.
     """
     try:
         resolved = prefix.resolve()
@@ -994,6 +1000,11 @@ def _mountable_prefix(prefix: Path, runtime_root: Path) -> bool:
             # /usr is handled above; anything else under these is a home, a
             # temp dir or a system directory, none of which is a runtime tree.
             return False
+    if is_within(project_root, resolved):
+        # A runtime tree that contains the project would expose the project's
+        # own files to the child read-only — refused wherever the project
+        # lives, not only where a blocklisted root happens to hold it.
+        return False
     return resolved.is_dir()
 
 
@@ -1031,7 +1042,7 @@ def _bubblewrap_command(scratch_dir: Path) -> list[str] | None:
     # already mounted whole, so it is not a prefix to add — but a prefix that
     # *is* the root is refused below, never quietly dropped.
     prefixes = {base_prefix, _prefix_of(executable)}
-    if any(not _mountable_prefix(p, runtime_root) for p in prefixes):
+    if any(not _mountable_prefix(p, runtime_root, project_root()) for p in prefixes):
         return None
     prefixes.discard(runtime_root)
 

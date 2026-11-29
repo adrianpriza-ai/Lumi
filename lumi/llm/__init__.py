@@ -21,7 +21,7 @@ from .base import (
     ToolCall,
 )
 from .keypool import STRATEGIES, KeyPool
-from .openai_compat import OpenAICompatClient
+from .openai_compat import OpenAICompatClient, SanitizedReply
 
 log = get_logger(__name__)
 
@@ -58,6 +58,7 @@ __all__ = [
     "USAGE_REASONING",
     "KeyPool",
     "OpenAICompatClient",
+    "SanitizedReply",
     "build_llm",
     "STRATEGIES",
 ]

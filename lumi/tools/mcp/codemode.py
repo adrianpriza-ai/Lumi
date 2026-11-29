@@ -94,11 +94,13 @@ CHECK_BACKOFF_SECONDS = 0.5
 #: http(s): ``validate_fetch_url`` refuses the schemes a fetcher must not
 #: follow, so ``file:///etc/passwd`` is caught too. The protocol-relative form
 #: requires a host-shaped prefix — an optional ``user@`` before it names the
-#: same address and must not hide the host — so ordinary ``a//b`` path text is
-#: not read as a URL.
+#: same address and must not hide the host. The userinfo may itself carry an
+#: ``@`` (``//u@@host``): backtracking ends at the last one, the host
+#: ``urlsplit`` resolves, so the shape requirement after it stays as strict as
+#: ever and ordinary ``a//b`` path text is still not read as a URL.
 _URL_PATTERN = re.compile(
     r"[A-Za-z][A-Za-z0-9+.\-]*://[^\s'\"<>`]+"
-    r"|//(?:[^/@\s]*@)?(?:\[[0-9A-Fa-f:.]+\]|localhost|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)"
+    r"|//(?:[^/\s]*@)?(?:\[[0-9A-Fa-f:.]+\]|localhost|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)"
     r"(?:[:/][^\s'\"<>`]*)?",
     re.IGNORECASE,
 )

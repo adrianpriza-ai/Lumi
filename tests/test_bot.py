@@ -3589,9 +3589,35 @@ async def test_reply_falls_back_to_bot_send_message_when_message_reply_raises_ba
     bot = DeletedMessageBot()
     update = make_update(bot, "hello")
 
-    await reply(update, "still delivered to chat", strict=True)
+    await reply(update, "still delivered to chat", strict=True, reply_to_message_id=101)
     assert len(bot.sent) == 1
     assert bot.sent[0]["text"] == "still delivered to chat"
+
+
+async def test_reply_delivers_to_chat_when_reply_target_is_gone_without_effective_message() -> None:
+    """When the update has no effective_message and the stale reply target rejects
+    both attempts, the chunk still lands via a direct chat send."""
+    from telegram import Chat, Update
+    from telegram.error import BadRequest
+
+    from lumi.bot import reply
+
+    class DeletedMessageBot(FakeBot):
+        async def send_message(self, chat_id: Any, text: str, **kwargs: Any) -> Any:
+            if kwargs.get("reply_to_message_id") is not None:
+                raise BadRequest("Message to be replied not found")
+            return await super().send_message(chat_id, text, **kwargs)
+
+    bot = DeletedMessageBot()
+    update = Update(update_id=1)
+    update.set_bot(bot)
+    object.__setattr__(update, "_effective_chat", Chat(id=42, type="private"))
+
+    await reply(update, "still delivered to chat", reply_to_message_id=101, strict=True)
+    assert len(bot.sent) == 1
+    assert bot.sent[0]["chat_id"] == 42
+    assert bot.sent[0]["text"] == "still delivered to chat"
+    assert "reply_to_message_id" not in bot.sent[0]
 
 
 async def test_reply_html_falls_back_to_bot_send_message_when_reply_target_is_gone() -> None:
@@ -3614,6 +3640,79 @@ async def test_reply_html_falls_back_to_bot_send_message_when_reply_target_is_go
     assert len(bot.sent) == 1, "the fallback delivers once, not twice"
     assert bot.sent[0]["text"] == "&lt;b&gt;still delivered to chat&lt;/b&gt;"
     assert "reply_to_message_id" not in bot.sent[0]
+
+
+async def test_reply_html_delivers_to_chat_when_reply_target_is_gone_without_effective_message() -> (
+    None
+):
+    """When the update has no effective_message and the stale reply target rejects
+    both attempts, the card still lands in the chat via a direct chat send."""
+    from telegram import Chat, Update
+    from telegram.error import BadRequest
+
+    from lumi.bot import reply_html
+
+    class DeletedMessageBot(FakeBot):
+        async def send_message(self, chat_id: Any, text: str, **kwargs: Any) -> Any:
+            if kwargs.get("reply_to_message_id") is not None:
+                raise BadRequest("Message to be replied not found")
+            return await super().send_message(chat_id, text, **kwargs)
+
+    bot = DeletedMessageBot()
+    update = Update(update_id=1)
+    update.set_bot(bot)
+    object.__setattr__(update, "_effective_chat", Chat(id=42, type="private"))
+
+    await reply_html(update, "<b>still delivered to chat</b>", reply_to_message_id=101)
+    assert len(bot.sent) == 1, "the fallback delivers once, not twice"
+    assert bot.sent[0]["text"] == "&lt;b&gt;still delivered to chat&lt;/b&gt;"
+    assert "reply_to_message_id" not in bot.sent[0]
+
+
+async def test_reply_html_retries_with_escaped_text_on_transient_telegram_error() -> None:
+    """A transient generic TelegramError on the formatted attempt still gets the
+    escaped-text retry — one hiccup must not silently drop the chunk."""
+    from telegram.error import TelegramError
+
+    from lumi.bot import reply_html
+
+    class TransientErrorBot(FakeBot):
+        def __init__(self) -> None:
+            super().__init__()
+            self._failed = False
+
+        async def send_message(self, chat_id: Any, text: str, **kwargs: Any) -> Any:
+            if not self._failed and kwargs.get("parse_mode") is not None:
+                self._failed = True
+                raise TelegramError("simulate: transient Telegram hiccup")
+            return await super().send_message(chat_id, text, **kwargs)
+
+    bot = TransientErrorBot()
+    update = make_update(bot, "hello")
+
+    await reply_html(update, "<b>keeps going</b>", reply_to_message_id=101)
+    assert len(bot.sent) == 1
+    assert bot.sent[0]["text"] == "&lt;b&gt;keeps going&lt;/b&gt;"
+    assert bot.sent[0]["parse_mode"] is None
+
+
+async def test_reply_html_does_not_retry_after_oserror(caplog) -> None:
+    """OSError on the formatted attempt is not retried — the escaped-text retry is
+    reserved for Telegram errors — so the failure is logged and nothing is sent."""
+    from lumi.bot import reply_html
+
+    class UnreachableBot(FakeBot):
+        async def send_message(self, chat_id: Any, text: str, **kwargs: Any) -> Any:
+            if kwargs.get("parse_mode") is not None:
+                raise OSError("network unreachable")
+            return await super().send_message(chat_id, text, **kwargs)
+
+    bot = UnreachableBot()
+    update = make_update(bot, "hello")
+
+    await reply_html(update, "<b>never retried</b>", reply_to_message_id=101)
+    assert bot.sent == []
+    assert "could not deliver a chunk" in caplog.text
 
 
 async def test_reply_html_threads_to_a_live_reply_target() -> None:

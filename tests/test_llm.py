@@ -807,6 +807,31 @@ async def test_a_security_rejection_does_not_fallback_when_disabled(config) -> N
     assert len(completions.requests) == 1
 
 
+async def test_a_stored_mode_is_not_inserted_when_the_fallback_flag_is_off(config) -> None:
+    """content_filter_fallback = False suppresses the sticky insertion along
+    with the ladder: the stored mode must not ride a request whose security
+    failures are meant to surface raw — the original messages go out as-is."""
+    config.llm.content_filter_fallback = False
+    code_18_err = status_error(
+        400,
+        "Error code: 400 - {'error': {'message': 'Inappropriate input/output rejected for security reasons', 'type': 'invalid_request_error', 'code': '18'}}",
+    )
+    completions = StubCompletions(error=code_18_err)
+    messages = [
+        {"role": "system", "content": "You are Astolfo.\n\n## How you work\n- test"},
+        {"role": "user", "content": "hi"},
+    ]
+
+    with pytest.raises(LLMError):
+        await client_with(config, completions).complete(messages, security_mode="neutral_system")
+
+    assert len(completions.requests) == 1
+    sent = completions.requests[0]["messages"]
+    assert sent is messages
+    assert "Astolfo" in sent[0]["content"]
+    assert "## Who I am" not in sent[0]["content"]
+
+
 async def test_a_flagged_for_security_reasons_message_still_triggers_the_ladder(config) -> None:
     """Recall guard for the rejection net: providers also flag with the bare
     "security reasons" phrase ("flagged for security reasons"), and those
@@ -1441,6 +1466,43 @@ async def test_the_ladder_steps_down_before_any_delta_is_sent(config) -> None:
     assert "max_completion_tokens" not in stream.requests[1]
 
 
+async def test_a_failing_stored_mode_streams_the_same_ladder(config) -> None:
+    """With an on_delta viewer, a stored mode that stops working behaves
+    exactly as it does unstreamed: the payload is resampled as itself, then a
+    stronger mode wins. Every refusal lands at create — before a token — so
+    the text is delivered once."""
+    code_18_err = status_error(
+        400,
+        "Error code: 400 - {'error': {'message': 'Inappropriate input/output rejected for security reasons', 'type': 'invalid_request_error', 'code': '18'}}",
+    )
+    stream = StreamCompletions(
+        code_18_err,
+        code_18_err,
+        code_18_err,
+        [chunk(content="safe answer"), chunk(finish="stop")],
+    )
+    seen: list[tuple[str, str]] = []
+    messages = persona_messages()
+
+    result = await client_with(config, stream).complete(
+        messages, security_mode="neutral_system", on_delta=collector(seen)
+    )
+
+    # Same request count as the unstreamed ladder: the stored payload, its
+    # two resamples, then minimal_system — detrigger is a no-op on the
+    # already-neutral payload and neutral_system is the mode that just failed.
+    assert len(stream.requests) == 4
+    assert "Astolfo" not in stream.requests[0]["messages"][0]["content"]
+    for resample in stream.requests[1:3]:
+        assert resample["messages"] == stream.requests[0]["messages"]
+    assert stream.requests[3]["messages"][0]["content"] == "You are a helpful assistant."
+    assert [text for _, text in seen] == ["safe answer"]
+    assert result.text == "safe answer"
+    assert result.security_sanitization_mode == "minimal_system"
+    # Sanitization rewrote a copy: the caller's list still carries the persona.
+    assert "Astolfo" in messages[0]["content"]
+
+
 async def test_a_key_rotation_before_the_first_token_duplicates_nothing(
     config, monkeypatch
 ) -> None:
@@ -1601,6 +1663,40 @@ async def test_the_vision_route_forwards_on_delta(config) -> None:
 
     assert result.text == "from vision"
     assert seen["on_delta"] is callback
+
+
+async def test_the_vision_route_receives_the_stored_security_mode(config) -> None:
+    """The stored mode follows the conversation whichever route serves it:
+    an image-bearing turn hands it to the [llm.vision] sub-client — and only
+    when one is stored, since the parameter is this adapter's extension, not
+    every client's."""
+    main = client_with(config, StubCompletions(reply("unused")))
+    seen: dict[str, Any] = {}
+
+    class RecordingVision:
+        async def complete(self, messages, *, tools=None, on_delta=None, **kwargs):
+            seen["kwargs"] = kwargs
+            return SimpleNamespace(text="from vision")
+
+    main.vision = RecordingVision()
+    with_image = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "what is this?"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ],
+        }
+    ]
+
+    result = await main.complete(with_image, security_mode="neutral_system")
+
+    assert result.text == "from vision"
+    assert seen["kwargs"] == {"security_mode": "neutral_system"}
+
+    await main.complete(with_image)
+
+    assert seen["kwargs"] == {}, "with no mode stored, no kwarg goes out"
 
 
 # --------------------------------------------------------------------------- #

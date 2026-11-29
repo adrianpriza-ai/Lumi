@@ -1162,7 +1162,7 @@ async def reply(
             except BadRequest:
                 # If replying to the message failed (e.g. original message was deleted),
                 # fall back to sending directly to the chat without reply_to_message_id.
-                if chat is not None and bot is not None and message is not None:
+                if chat is not None and bot is not None:
                     try:
                         await bot.send_message(
                             chat_id=chat.id,
@@ -1240,13 +1240,13 @@ async def reply_html(
     for chunk in split_message(text):
         try:
             await _send_chunk(chunk, formatted=True)
-        except BadRequest:
+        except (BadRequest, TelegramError):
             try:
                 await _send_chunk(escape_html(chunk), formatted=False)
             except BadRequest:
                 # If replying to the message failed (e.g. original message was deleted),
                 # fall back to sending directly to the chat without reply_to_message_id.
-                if chat is not None and bot is not None and message is not None:
+                if chat is not None and bot is not None:
                     try:
                         await bot.send_message(
                             chat_id=chat.id,
@@ -1260,7 +1260,9 @@ async def reply_html(
                     log.warning("could not deliver a chunk: rejected by Telegram")
             except (TelegramError, OSError) as exc:
                 log.warning("could not deliver a chunk: %s", exc)
-        except (TelegramError, OSError) as exc:
+        # TelegramError on the formatted attempt already went to the escaped
+        # retry above; only a transport failure skips it.
+        except OSError as exc:
             log.warning("could not deliver a chunk: %s", exc)
 
 

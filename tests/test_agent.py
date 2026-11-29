@@ -1994,6 +1994,42 @@ async def test_reload_clears_the_stored_mode_with_the_persona(config) -> None:
     assert agent.conversation(CHAT).security_sanitization_mode is None
 
 
+async def test_a_pre_contract_client_is_not_handed_the_stored_mode(config) -> None:
+    """security_mode is part of the LLMClient contract now, but a custom client
+    predating it keeps the plain signature — and must still work with a mode
+    stored: the kwarg stays home instead of raising a raw TypeError mid-turn."""
+    llm = StickyLLM([SanitizedReply(text="a", security_sanitization_mode="neutral_system")])
+    agent = make_agent(config, [], llm=llm)
+    await agent.handle(CHAT, "one")
+    assert agent.conversation(CHAT).security_sanitization_mode == "neutral_system"
+
+    plain = FakeLLM([make_reply("b")])  # its complete() has no security_mode slot
+    agent.llm = plain
+    result = await agent.handle(CHAT, "two")
+
+    assert result.ok
+    assert result.text == "b"
+    assert len(plain.calls) == 1  # the kwarg would have raised TypeError before this
+    # The suppressed call never sent the mode, so the bookkeeping keeps it
+    # stored for a contract client to pick up later.
+    assert agent.conversation(CHAT).security_sanitization_mode == "neutral_system"
+
+
+async def test_a_contract_client_still_receives_the_stored_mode(config) -> None:
+    """The signature guard is not blanket suppression: a client that accepts
+    security_mode is handed the stored mode even when the client that earned
+    it was swapped out in between."""
+    llm = StickyLLM([SanitizedReply(text="a", security_sanitization_mode="neutral_system")])
+    agent = make_agent(config, [], llm=llm)
+    await agent.handle(CHAT, "one")
+
+    llm = StickyLLM([make_reply("b")])
+    agent.llm = llm
+    await agent.handle(CHAT, "two")
+
+    assert llm.modes_seen == ["neutral_system"]
+
+
 async def test_safe_mode_tells_the_chat_what_happened(config) -> None:
     """Dropping the persona is not silent: the note goes into the conversation
     and the transcript, and the step feed announces it — on a turn that then

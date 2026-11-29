@@ -26,8 +26,10 @@ from .base import Page, SearchHit, SearchResult, WebProvider, final_url, recent_
 
 #: Tool-name candidates, in order, for the endpoint's search tool. The
 #: generic ``arg_for`` below still reads the tool's own schema for the query
-#: parameter, so a renamed server keeps working.
-SEARCH_TOOLS: tuple[str, ...] = ("search", "you_search")
+#: parameter, so a renamed server keeps working. ``websearch`` is exact-listed
+#: on purpose: its "search" is suffix-side, so the prefix scan in
+#: ``_pick_tool`` can never pick it without also picking ``research``.
+SEARCH_TOOLS: tuple[str, ...] = ("search", "you_search", "websearch")
 
 #: Which tool counts as a page read when the endpoint offers one.
 FETCH_HINTS: tuple[str, ...] = ("scrape", "extract", "fetch")
@@ -169,12 +171,14 @@ class YouProvider(WebProvider):
 
     async def _pick_tool(self, names: tuple[str, ...], words: tuple[str, ...]):
         """The endpoint's first tool named in *names*, else the first whose
-        lowercased name carries one of *words* as a whole word.
+        lowercased name has a part that starts with one of *words*.
 
         The fallback used to substring-match, and handed a whole query or URL
-        to a plausible-but-wrong tool: ``research`` contains "search". Splitting
-        the name on non-alphanumerics keeps ``web_search`` matching and stops
-        ``research``.
+        to a plausible-but-wrong tool: ``research`` contains "search". Whole
+        words then over-corrected, missing ``fetcher``- and ``extractor``-style
+        names, so the parts now match by prefix — ``web_search`` and
+        ``web_fetcher`` still win, while ``research`` still loses because its
+        "search" hangs off the end.
         """
         try:
             tools = await self.client._list_tools(self._spec)
@@ -186,7 +190,7 @@ class YouProvider(WebProvider):
                 return tool
         for tool in tools:
             tokens = re.split(r"[^a-z0-9]+", tool.name.lower())
-            if any(token in words for token in tokens):
+            if any(token.startswith(word) for word in words for token in tokens):
                 return tool
         return None
 

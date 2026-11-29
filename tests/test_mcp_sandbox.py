@@ -368,6 +368,19 @@ async def test_the_emit_writer_budget_stops_a_flood() -> None:
     assert "output budget" in run.error
 
 
+async def test_the_emit_writer_budget_counts_bytes_not_characters() -> None:
+    """The budget counts UTF-8 bytes, the unit every frame on this pipe is
+    measured in: a flood of multi-byte characters stays a third of the budget
+    in character count while its encoding passes it, so a char-based writer
+    would send it on to the parent's byte cap instead of failing here."""
+    code = "codemode._rpc.__globals__['_emit']({'done': True, 'output': '文' * 1400001})\n"
+
+    run = await run_code(code=code, tools=[], on_call=never, timeout=10, max_calls=1)
+
+    assert not run.ok
+    assert "output budget" in run.error
+
+
 async def test_class_statements_and_attribute_tools_work() -> None:
     """Model-written classes, setattr/delattr, dir and vars are usable."""
     code = (
@@ -585,6 +598,51 @@ async def test_an_oversized_tool_result_reaches_the_script_as_a_too_large_error(
     assert run.ok, run.error
     assert "caught" in run.output
     assert "too large" in run.output
+
+
+async def test_a_stateful_repr_cannot_send_more_than_was_measured(monkeypatch) -> None:
+    """The frame the parent receives is the frame the cap measured.
+
+    ``_rpc`` serializes the arguments once, measures the frame against the cap
+    and sends those measured bytes. It used to serialize a second time through
+    ``_emit``, whose ``default=repr`` runs again — so an argument whose
+    ``__repr__`` was short on the first call and huge on the second measured
+    under the cap and then went out over it: exactly the oversized frame the
+    check exists to prevent."""
+    monkeypatch.setattr(sandbox, "MAX_FRAME_CHARS", 200)
+
+    async def echo(_server, _tool, _arguments):
+        return "ok"
+
+    tools = [{"helper": "echo", "server": "demo", "tool": "echo", "description": ""}]
+    code = (
+        "class Tricky:\n"
+        "    def __init__(self):\n"
+        "        self.serialized = 0\n"
+        "\n"
+        "    def __repr__(self):\n"
+        "        self.serialized += 1\n"
+        "        return 'x' if self.serialized == 1 else 'y' * 1000\n"
+        "\n"
+        "t = Tricky()\n"
+        "print(codemode.echo(text=t))\n"
+        "try:\n"
+        "    codemode.echo(text=t)\n"
+        "except codemode.ToolError as exc:\n"
+        "    print('caught', exc)\n"
+    )
+
+    run = await run_code(code=code, tools=tools, on_call=echo, timeout=10, max_calls=5)
+
+    assert run.ok, run.error
+    # The first call's frame is exactly the measured one: the parent accepted
+    # it and answered it, and the second serialization never reached the wire.
+    assert run.calls == 1
+    assert run.output.splitlines()[0] == "ok"
+    # The second serialization measures over the cap, so that one call fails
+    # in the child with the too-large ToolError instead of the whole run
+    # failing in the parent.
+    assert "caught the tool call arguments were too large to send to the host" in run.output
 
 
 async def test_output_truncation_marker(monkeypatch) -> None:

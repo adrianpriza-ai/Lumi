@@ -57,9 +57,11 @@ def test_the_root_is_never_a_mount_ancestor() -> None:
     """Every path is \"under\" /, so the root must be an equality check. The
     first version of the relocated-prefix support got this wrong and refused
     every interpreter that was not under /usr."""
-    assert sandbox._mountable_prefix(Path("/"), Path("/usr")) is False
-    assert sandbox._mountable_prefix(Path("/usr"), Path("/usr")) is True
-    assert sandbox._mountable_prefix(Path("/usr/local"), Path("/usr")) is True
+    assert sandbox._mountable_prefix(Path("/"), Path("/usr"), sandbox.project_root()) is False
+    assert sandbox._mountable_prefix(Path("/usr"), Path("/usr"), sandbox.project_root()) is True
+    assert (
+        sandbox._mountable_prefix(Path("/usr/local"), Path("/usr"), sandbox.project_root()) is True
+    )
 
 
 def _outside_runtime_trees(path: Path) -> bool:
@@ -73,7 +75,7 @@ def _outside_runtime_trees(path: Path) -> bool:
     resolved = path.resolve()
     if resolved == Path("/").resolve() or resolved.is_relative_to(Path("/usr").resolve()):
         return False
-    return sandbox._mountable_prefix(path, Path("/usr").resolve())
+    return sandbox._mountable_prefix(path, Path("/usr").resolve(), sandbox.project_root())
 
 
 def _relocated_prefix() -> tuple[Path, Path]:
@@ -134,7 +136,10 @@ def test_a_prefix_that_is_too_broad_is_refused(monkeypatch) -> None:
     """A prefix that would expose a home, a temp dir or a system directory is
     not mountable, and the sandbox refuses to run rather than jail loosely."""
     for too_broad in ("/home/runner/.pyenv/versions/3.12", "/tmp/py", "/var/lib/py", "/etc/py"):
-        assert sandbox._mountable_prefix(Path(too_broad), Path("/usr")) is False, too_broad
+        assert (
+            sandbox._mountable_prefix(Path(too_broad), Path("/usr"), sandbox.project_root())
+            is False
+        ), too_broad
         assert _command_for(f"{too_broad}/bin/python3", too_broad, monkeypatch) is None, too_broad
 
 
@@ -145,7 +150,42 @@ def test_the_root_as_prefix_is_refused_end_to_end(monkeypatch) -> None:
     subtracting / from the prefix set hid the refusal and built a command."""
     for executable in ("/usr/bin/python3", "/bin/python3"):  # /bin → /usr/bin on many distros
         assert _command_for(executable, "/", monkeypatch) is None, executable
-    assert sandbox._mountable_prefix(Path("/"), Path("/usr")) is False
+    assert sandbox._mountable_prefix(Path("/"), Path("/usr"), sandbox.project_root()) is False
+
+
+def test_a_prefix_that_contains_the_project_is_refused(tmp_path, monkeypatch) -> None:
+    """A runtime tree that holds the project would hand the child the project's
+    own files read-only, so it is refused structurally — wherever the project
+    lives, not only on hosts where a blocklisted root happens to contain it.
+    The blocklist is cleared so the refusal here is the project check's own."""
+    monkeypatch.setattr(sandbox, "_NEVER_MOUNT", ())
+    project = tmp_path / "project"
+    project.mkdir()
+    assert sandbox._mountable_prefix(tmp_path, Path("/usr"), project) is False
+    assert sandbox._mountable_prefix(project, Path("/usr"), project) is False
+    monkeypatch.setattr(sandbox, "project_root", lambda: project)
+    assert _command_for(f"{tmp_path}/bin/python3", str(tmp_path), monkeypatch) is None
+
+
+def test_a_runtime_tree_beside_the_project_is_still_mountable(tmp_path, monkeypatch) -> None:
+    """The guarantee is one-directional — the doc refuses a tree *containing*
+    the project — so a runtime that merely shares a parent with the project
+    contains none of it and stays mountable."""
+    monkeypatch.setattr(sandbox, "_NEVER_MOUNT", ())
+    project = tmp_path / "project"
+    runtime = tmp_path / "runtime"
+    (project / "src").mkdir(parents=True)
+    (runtime / "bin").mkdir(parents=True)
+    assert sandbox._mountable_prefix(runtime, Path("/usr"), project) is True
+    monkeypatch.setattr(sandbox, "project_root", lambda: project)
+    command = _command_for(f"{runtime}/bin/python3", str(runtime), monkeypatch)
+    assert command is not None
+    assert (str(runtime), str(runtime)) in _ro_binds(command)
+
+
+def test_usr_is_mountable_whatever_the_project_is(tmp_path) -> None:
+    """/usr is mounted whole either way, so the fast path does not move."""
+    assert sandbox._mountable_prefix(Path("/usr"), Path("/usr"), tmp_path) is True
 
 
 def test_a_missing_runtime_directory_is_refused(monkeypatch) -> None:
