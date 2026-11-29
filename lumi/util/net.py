@@ -34,7 +34,7 @@ from urllib.parse import urlsplit
 #: Hostnames that always mean "somewhere on this machine or the local subnet",
 #: matched case-insensitively; ``*.local`` is mDNS, ``*.localhost`` and
 #: ``*.localdomain`` resolve on most Unix systems.
-_PRIVATE_HOSTLETS = (
+PRIVATE_HOSTLETS = (
     "localhost",
     "localdomain",
     "local",
@@ -55,7 +55,7 @@ def _host_reason(host: str) -> str | None:
     lowered = host.lower().strip("[]").rstrip(".")
     if lowered in _RESERVED_HOSTNAMES:
         return "unspecified address"
-    for suffix in _PRIVATE_HOSTLETS:
+    for suffix in PRIVATE_HOSTLETS:
         if lowered == suffix or lowered.endswith("." + suffix):
             return "loopback/local hostname"
 
@@ -126,4 +126,4 @@ def validate_fetch_url(url: str) -> str | None:
     return _host_reason(host)
 
 
-__all__ = ["validate_fetch_url"]
+__all__ = ["PRIVATE_HOSTLETS", "validate_fetch_url"]

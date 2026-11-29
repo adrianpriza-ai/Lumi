@@ -233,7 +233,8 @@ before it changes; the shell asks separately before *running* such a file
 
 `edit` is the right default for a change to an existing file; `write` is for
 creating one or replacing all of it. Both are confined to `tools.files.writable`
-(default: `workspace/` and `data/skills/`) and both refuse the shell policy's protected paths —
+(default: the whole project; the committed config.toml pins `workspace/` and
+`data/skills/`) and both refuse the shell policy's protected paths —
 a `.git/hooks` file, an ssh key, or the bot's own `config.toml`,
 `data/whitelist.json` or `.mcp.json` is off-limits through either tool.
 
@@ -521,9 +522,12 @@ mount namespaces. It sees the read-only Python runtime and an empty,
 read-only scratch directory, but not the host home, project files or network.
 The interpreter's internals remain introspectable, so the namespace scrub is
 defense in depth; the OS namespace is the boundary. Execution fails closed
-unless bubblewrap is installed, the Python runtime is under `/usr`, and the
-requested namespaces can be created. This does not defend against kernel
-vulnerabilities. The child has a wall-clock timeout and hard resource limits.
+unless bubblewrap is installed, the runtime's install prefix is mountable —
+not the root, a home, a temp dir, or a tree containing the project — and the
+requested namespaces can be created. `/usr` is one such prefix; a pyenv, `/opt`
+or tool-cache runtime is mounted read-only at its own path instead. This does
+not defend against kernel vulnerabilities. The child has a wall-clock timeout
+and hard resource limits.
 
 The approval prompt is still important: it is a structural summary, not a
 prefix of the code — every `codemode` call site in source order, with its

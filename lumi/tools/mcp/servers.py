@@ -64,6 +64,7 @@ from ...config import MCPConfig
 from ...paths import resolve
 from ...util.env import SECRET_PATTERN, scrubbed_env
 from ...util.log import get_logger
+from ...util.net import PRIVATE_HOSTLETS
 from .oauth import MCPOAuthLoginRequired
 from .trust import MCPTrustError, MCPTrustStore, entry_digest, trust_path
 
@@ -296,16 +297,19 @@ class ServerSpec:
         The declaration wins; without one the transport decides. A local
         server runs as this user, next to the loopback interface and the cloud
         metadata endpoint, so its URL arguments are targets. A remote server
-        fetches from its own network — unless its endpoint is itself a
-        loopback/private literal, which is a gateway running here in all but
-        name. The tool's *name* decides nothing: MCP advertises no fetch
-        capability, and `get_page` fetches as surely as `fetch` does.
+        fetches from its own network — unless its endpoint is itself loopback
+        (a private literal, or a local hostname such as ``localhost`` or
+        ``gw.internal``), which is a gateway running here in all but name. The
+        tool's *name* decides nothing: MCP advertises no fetch capability, and
+        `get_page` fetches as surely as `fetch` does.
         """
         if self.fetches is not None:
             return self.fetches
         if self.is_local:
             return True
-        host = (urlsplit(self.url).hostname or "").strip("[]")
+        host = (urlsplit(self.url).hostname or "").strip("[]").lower()
+        if any(host == s or host.endswith("." + s) for s in PRIVATE_HOSTLETS):
+            return True
         try:
             return not ipaddress.ip_address(host).is_global
         except ValueError:

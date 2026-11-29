@@ -15,6 +15,7 @@ endpoint is built in, not configured.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -91,7 +92,7 @@ class YouProvider(WebProvider):
 
     async def search(self, query: str, max_results: int, days: int | None = None) -> SearchResult:
         result = SearchResult(query=query, provider=self.name)
-        tool = await self._pick_tool(SEARCH_TOOLS, lambda name: "search" in name)
+        tool = await self._pick_tool(SEARCH_TOOLS, ("search",))
         if tool is None:
             result.error = "you.com advertises no search tool"
             return result
@@ -127,7 +128,7 @@ class YouProvider(WebProvider):
         return result
 
     async def fetch(self, url: str) -> Page:
-        tool = await self._pick_tool((), lambda name: any(k in name for k in FETCH_HINTS))
+        tool = await self._pick_tool((), FETCH_HINTS)
         if tool is None:
             return Page(url=url, markdown="you.com advertises no fetch tool")
 
@@ -166,8 +167,15 @@ class YouProvider(WebProvider):
             markdown="you fetch failed: server returned content without a final URL",
         )
 
-    async def _pick_tool(self, names: tuple[str, ...], predicate):
-        """The endpoint's first tool matching *names*, else *predicate*."""
+    async def _pick_tool(self, names: tuple[str, ...], words: tuple[str, ...]):
+        """The endpoint's first tool named in *names*, else the first whose
+        lowercased name carries one of *words* as a whole word.
+
+        The fallback used to substring-match, and handed a whole query or URL
+        to a plausible-but-wrong tool: ``research`` contains "search". Splitting
+        the name on non-alphanumerics keeps ``web_search`` matching and stops
+        ``research``.
+        """
         try:
             tools = await self.client._list_tools(self._spec)
         except Exception:  # noqa: BLE001 - a dead endpoint is reported by the caller
@@ -177,7 +185,8 @@ class YouProvider(WebProvider):
             if tool.name.lower() in lowered:
                 return tool
         for tool in tools:
-            if predicate(tool.name.lower()):
+            tokens = re.split(r"[^a-z0-9]+", tool.name.lower())
+            if any(token in words for token in tokens):
                 return tool
         return None
 

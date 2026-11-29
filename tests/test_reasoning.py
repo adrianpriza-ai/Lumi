@@ -168,6 +168,9 @@ def test_value_problems_are_not_mistaken_for_unknown_parameters(message: str) ->
         "BadRequestError: Error code: 400 - {'error': {'message': 'Inappropriate input/output rejected for security reasons', 'type': 'invalid_request_error', 'code': '18'}}",
         "Inappropriate input/output rejected for security reasons",
         "Request was rejected for security reasons",
+        "Your prompt was flagged for security reasons",
+        "Request blocked for security reasons",
+        "The output was denied for security reasons",
         "Triggered content_filter policy",
         "Error: content_policy_violation: sensitive content detected",
         "Your request was flagged by moderation system",
@@ -189,6 +192,28 @@ def test_security_rejection_from_structured_body() -> None:
         }
     }
     assert is_security_rejection(err)
+
+
+def test_an_account_error_that_merely_says_security_reasons_is_not_moderation() -> None:
+    """Bare "security reasons" is back in the net for recall — "flagged for
+    security reasons" is real moderation — but the phrase also closes account
+    failures. When it is the only hint that matched, account and credential
+    wording in the same message vetoes the match, so an ordinary failure is
+    not classified as moderation and sent down the paid fallback ladder."""
+    assert not is_security_rejection(RuntimeError("your account was locked for security reasons"))
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "your api key was disabled for security reasons",
+        "sign-in blocked for security reasons after too many attempts",
+        "your subscription was suspended for security reasons",
+        "billing verification failed for security reasons",
+    ],
+)
+def test_account_wording_with_security_reasons_is_not_moderation(message: str) -> None:
+    assert not is_security_rejection(RuntimeError(message))
 
 
 def test_normal_errors_are_not_mistaken_for_security_rejection() -> None:

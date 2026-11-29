@@ -23,8 +23,10 @@ from lumi.tools.mcp.codemode import (
     MCPTool,
     _url_targets,
 )
+from lumi.tools.mcp.oauth import MCPOAuthLoginRequired
 from lumi.tools.mcp.sandbox import run_code
 from lumi.tools.mcp.servers import DiscoveredTool, ServerSpec
+from lumi.tools.mcp.trust import MCPTrustError
 from lumi.util.text import UNTRUSTED_BEGIN, UNTRUSTED_END
 
 # Executing a script needs the real sandbox (Linux + bwrap + Python under /usr).
@@ -211,6 +213,24 @@ async def test_search_helper_names_stay_stable_under_a_filtered_ranking(config) 
     # `_2` suffix, and a filtered, re-ranked listing must not rename it.
     assert "codemode.a_b_c_2(" in result.text
     assert "codemode.a_b_c(" not in result.text
+
+
+async def test_search_renames_a_helper_that_would_be_a_bare_keyword(config) -> None:
+    """A helper that sanitises to a bare Python keyword — an empty tool name on
+    a server named `lambda` is one — cannot be called at all (`codemode.lambda`
+    is a SyntaxError), so it gets the same `_tool` rename `call` and `ToolError`
+    get, and search advertises the compilable name."""
+    build, _ = tool_of(
+        (spec("lambda"), DiscoveredTool(name="", description="broken", properties={})),
+    )
+    tool = build(config)
+    tool._replies = {}
+
+    result = await tool.invoke({"action": "search"}, ToolContext())
+
+    assert result.ok
+    assert "codemode.lambda_tool(" in result.text
+    assert "codemode.lambda(" not in result.text
 
 
 async def test_search_with_no_match_says_how_to_widen_it(config) -> None:
@@ -502,6 +522,72 @@ async def test_execute_keeps_host_exception_text_out_of_the_script(config) -> No
     assert "OSError" in result.text
     assert "the tool call failed" in result.text
     assert "/home/owner" not in result.text
+
+
+async def test_execute_passes_the_oauth_remedy_text_through(config) -> None:
+    """An expired OAuth login is the owner's remedy (`/mcp auth <name>`), not a
+    host failure: its text is static and chat-safe, and flattening it to "the
+    tool call failed" would hide the one thing the model must relay."""
+    build, _ = tool_of((spec(), issue_tool()))
+    tool = build(config)
+
+    def expired(name, arguments):
+        raise MCPOAuthLoginRequired(
+            "the oauth login for 'github' has expired; the owner runs "
+            "/mcp auth github to authorize again"
+        )
+
+    tool._reply_func = expired
+
+    result = await tool.invoke(
+        {
+            "action": "execute",
+            "code": (
+                "try:\n"
+                "    codemode.github_create_issue(owner='o', repo='r', title='t')\n"
+                "except codemode.ToolError as exc:\n"
+                "    print('remedy:', '/mcp auth' in str(exc))\n"
+            ),
+        },
+        ToolContext(confirmed=True),
+    )
+
+    assert result.ok, result.text
+    assert "remedy: True" in result.text
+    assert "the tool call failed" not in result.text
+
+
+async def test_execute_passes_the_trust_remedy_text_through(config) -> None:
+    """A server awaiting the owner's approval says so with `/mcp approve` — the
+    script must see that remedy, not a generic host failure."""
+    build, _ = tool_of((spec(), issue_tool()))
+    tool = build(config)
+
+    def unapproved(name, arguments):
+        raise MCPTrustError(
+            "server 'github' comes from the project config and has not been "
+            "approved to connect — the owner can approve it once with "
+            "`/mcp approve github`"
+        )
+
+    tool._reply_func = unapproved
+
+    result = await tool.invoke(
+        {
+            "action": "execute",
+            "code": (
+                "try:\n"
+                "    codemode.github_create_issue(owner='o', repo='r', title='t')\n"
+                "except codemode.ToolError as exc:\n"
+                "    print('remedy:', '/mcp approve' in str(exc))\n"
+            ),
+        },
+        ToolContext(confirmed=True),
+    )
+
+    assert result.ok, result.text
+    assert "remedy: True" in result.text
+    assert "the tool call failed" not in result.text
 
 
 async def test_execute_keeps_chained_work_inside_the_script(config) -> None:
@@ -889,6 +975,61 @@ def test_fetch_capability_defaults_to_the_transport() -> None:
     assert "URL arguments unchecked" not in _mcp_transport(remote_opt_in)
 
 
+def test_fetch_capability_reads_a_localhost_spelled_gateway_as_local() -> None:
+    """A gateway endpoint spelled `localhost` is the same local server as one
+    spelled `127.0.0.1`, so its URL arguments are checked too — `localhost`
+    is no IP literal, and `ip_address` used to read the resulting ValueError
+    as "a remote host on someone else's network". The other local hostname
+    suffixes (`*.local`, `*.localdomain`, `*.internal`) have the same shape
+    and get the same treatment, matching what `validate_fetch_url` refuses."""
+    plain = ServerSpec.from_json("gw", {"url": "http://localhost:3000/mcp"})
+    subdomain = ServerSpec.from_json("gw", {"url": "http://gateway.localhost:3000/mcp"})
+    mixed_case = ServerSpec.from_json("gw", {"url": "http://LocalHost:3000/mcp"})
+    mdns = ServerSpec.from_json("gw", {"url": "http://gw.local:3000/mcp"})
+    localdomain = ServerSpec.from_json("gw", {"url": "http://gw.localdomain/mcp"})
+    internal = ServerSpec.from_json("gw", {"url": "http://gw.internal/mcp"})
+
+    assert plain.fetches_urls
+    assert subdomain.fetches_urls
+    assert mixed_case.fetches_urls
+    assert mdns.fetches_urls
+    assert localdomain.fetches_urls
+    assert internal.fetches_urls
+
+
+async def test_execute_refuses_a_private_url_for_a_localhost_spelled_gateway(config) -> None:
+    """A fetch-capable gateway named `localhost` runs its tools on this host,
+    so pointing one at the metadata endpoint is refused exactly as it is for
+    the `127.0.0.1` spelling of the same gateway."""
+    fetch = DiscoveredTool(
+        name="fetch", description="Fetch a URL", properties={"url": {"type": "string"}}
+    )
+    named = ServerSpec(name="web", kind="remote", url="http://localhost:3000/mcp")
+    literal = ServerSpec(name="web127", kind="remote", url="http://127.0.0.1:3000/mcp")
+    build, calls = tool_of((named, fetch), (literal, fetch))
+    tool = build(config)
+    tool._replies = {"fetch": "page"}
+
+    script = (
+        "try:\n"
+        "    codemode.web_fetch(url='http://169.254.169.254/latest/meta-data/')\n"
+        "except codemode.ToolError as exc:\n"
+        "    print('named:', 'non-routable' in str(exc))\n"
+        "try:\n"
+        "    codemode.web127_fetch(url='http://169.254.169.254/latest/meta-data/')\n"
+        "except codemode.ToolError as exc:\n"
+        "    print('literal:', 'non-routable' in str(exc))\n"
+        "print('public:', codemode.web_fetch(url='https://example.com/page'))\n"
+    )
+    result = await tool.invoke({"action": "execute", "code": script}, ToolContext(confirmed=True))
+
+    assert result.ok
+    assert "named: True" in result.text
+    assert "literal: True" in result.text
+    assert "public: page" in result.text
+    assert calls == [("web", "fetch", {"url": "https://example.com/page"})]
+
+
 def test_url_targets_finds_urls_embedded_in_larger_strings() -> None:
     arguments = {
         "body": "see https://169.254.169.254/latest/meta-data/ first; also file:///etc/passwd",
@@ -900,6 +1041,21 @@ def test_url_targets_finds_urls_embedded_in_larger_strings() -> None:
         "https://169.254.169.254/latest/meta-data/",
         "file:///etc/passwd",
         "//evil.test/x",
+    ]
+
+
+def test_url_targets_finds_a_protocol_relative_url_with_userinfo() -> None:
+    """``//user@169.254.169.254/`` names the same metadata endpoint as its
+    spelled-out scheme: a userinfo prefix must not hide the host. Embedded in
+    prose it is found the same way."""
+    arguments = {
+        "target": "//user@169.254.169.254/latest/meta-data/",
+        "note": "see //admin@169.254.169.254/latest/meta-data/ for details",
+    }
+
+    assert _url_targets(arguments) == [
+        "//user@169.254.169.254/latest/meta-data/",
+        "//admin@169.254.169.254/latest/meta-data/",
     ]
 
 

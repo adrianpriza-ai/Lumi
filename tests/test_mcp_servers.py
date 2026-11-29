@@ -732,6 +732,42 @@ async def test_a_timeout_is_not_retried(config) -> None:
     await provider.aclose()
 
 
+async def test_a_protocol_error_is_not_retried(config) -> None:
+    """McpError (1.x) / MCPError (2.x) is the server answering, not a dead
+    transport — the request ran, and re-sending it could repeat a write."""
+    from conftest import mcp_error
+    from mcp.types import ErrorData
+
+    from lumi.tools.mcp.servers import MCP_ERRORS
+
+    assert MCP_ERRORS  # mcp is a hard dependency, so the classes exist
+    error_cls = MCP_ERRORS[0]
+
+    payload = _mcp_project(config)
+    provider = provider_of(config)
+    opened: list[str] = []
+
+    class Refusing(FakeSession):
+        async def call_tool(self, name, arguments, read_timeout_seconds=None):
+            raise mcp_error(error_cls, ErrorData(code=-32602, message="bad arguments"))
+
+    async def fake_open(stack, spec):
+        opened.append(spec.name)
+        return Refusing(payload)
+
+    provider._open = fake_open  # type: ignore[method-assign]
+    spec = provider.servers()[0]
+    tool = (await provider._list_tools(spec))[0]
+
+    with pytest.raises(error_cls):
+        await provider.call_tool(spec, tool, {})
+
+    assert opened == ["tavily"]  # one attempt, no respawn
+    # Unlike a dead transport, a server reply keeps the session cached.
+    assert spec.name in provider._sessions
+    await provider.aclose()
+
+
 async def test_aclose_releases_every_cached_session(config) -> None:
     payload = _mcp_project(config)
     provider = provider_of(config)

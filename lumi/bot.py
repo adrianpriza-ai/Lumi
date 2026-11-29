@@ -375,6 +375,7 @@ def _render_config(config: Config, memory_limit: int) -> str:
             f"- agent: {llm.max_tool_iterations} tool iterations"
             f" · history: {'as much as fits' if not llm.history_turns else f'at least {llm.history_turns} turns'}"
             f" · memory {memory_cap}",
+            f"- content filter fallback: {'on' if llm.content_filter_fallback else 'off'}",
             "",
             f"<b>web</b> — {'enabled' if web.enabled else 'DISABLED'}",
             f"- order: {' → '.join(escape_html(p) for p in web.provider_order)}",
@@ -390,7 +391,9 @@ def _render_config(config: Config, memory_limit: int) -> str:
             )
             + f" · timeout {web.mcp.timeout_seconds}s"
             + f" · code {web.mcp.code_timeout_seconds:g}s / {web.mcp.max_code_calls} calls"
-            + (" · asks before each script" if web.mcp.ask_before_call else " · no approval prompt"),
+            + (
+                " · asks before each script" if web.mcp.ask_before_call else " · no approval prompt"
+            ),
             f"- call timeout {web.timeout_seconds}s · page content {web_content}",
             "",
             f"<b>shell</b> — cwd {escape_html(str(shell.cwd))} · timeout {shell.timeout_seconds}s"
@@ -1237,10 +1240,28 @@ async def reply_html(
     for chunk in split_message(text):
         try:
             await _send_chunk(chunk, formatted=True)
-        except (BadRequest, TelegramError) as exc:
-            log.warning("could not deliver a chunk: %s", exc)
-            with contextlib.suppress(TelegramError):
+        except BadRequest:
+            try:
                 await _send_chunk(escape_html(chunk), formatted=False)
+            except BadRequest:
+                # If replying to the message failed (e.g. original message was deleted),
+                # fall back to sending directly to the chat without reply_to_message_id.
+                if chat is not None and bot is not None and message is not None:
+                    try:
+                        await bot.send_message(
+                            chat_id=chat.id,
+                            text=escape_html(chunk),
+                            disable_web_page_preview=True,
+                            **kwargs,
+                        )
+                    except (TelegramError, OSError) as exc:
+                        log.warning("could not deliver a chunk to chat: %s", exc)
+                else:
+                    log.warning("could not deliver a chunk: rejected by Telegram")
+            except (TelegramError, OSError) as exc:
+                log.warning("could not deliver a chunk: %s", exc)
+        except (TelegramError, OSError) as exc:
+            log.warning("could not deliver a chunk: %s", exc)
 
 
 class _Typing:
@@ -1405,7 +1426,8 @@ def step_label(kind: str, detail: str = "") -> str:
     Two kinds carry their own text rather than a fixed label: a ``send`` step
     says what was sent (the tool's ``step_detail`` is ``send <first words>``),
     and the agent loop's ``budget`` / ``wrap_up`` steps say how much of the
-    tool budget is left — the owner sees the meter the model sees.
+    tool budget is left — the owner sees the meter the model sees. The
+    ``safe_mode`` step explains a persona the model did not choose.
     """
     if kind == "thinking":
         return STEP_LABELS["thinking"]
@@ -1413,6 +1435,8 @@ def step_label(kind: str, detail: str = "") -> str:
         return f"⏳ {detail} tool round trip{'s' if detail != '1' else ''} left"
     if kind == "wrap_up":
         return "📝 Tool limit reached, wrapping up"
+    if kind == "safe_mode":
+        return "🛡 Provider rejected the persona; continuing neutral until /reload"
     if kind == "tool":
         if detail == "send" or detail.startswith("send "):
             return f"{STEP_LABELS['send']}{detail[len('send') :]}"
@@ -3044,10 +3068,25 @@ def build_handlers(config: Config) -> list[Any]:
                 await reply(update, f"i broke on that: {format_error(exc)}")
                 return
         await _note_paused(feed, result)
+        # The origins below are keyed by pending action id and only popped in
+        # _resolve and /reset — an approval the owner never answered expires on
+        # the agent's side (its TTL, cancelled with no tap) and so left its
+        # entry behind until the chat was reset. Reconcile every turn against
+        # what is actually still waiting: ids the agent no longer holds are
+        # dropped, entries for actions still pending survive, and re-recording
+        # below keeps the original message id for those.
+        still_pending = {action.id for action in agent.conversation(chat_id).pending}
+        reply_origins: dict[int | str, dict[str, int]] = context.bot_data.get(
+            "pending_reply_to", {}
+        )
+        chat_origins = reply_origins.get(chat_id)
+        if chat_origins:
+            for stale_id in [aid for aid in chat_origins if aid not in still_pending]:
+                chat_origins.pop(stale_id)
+            if not chat_origins:
+                reply_origins.pop(chat_id, None)
         if result.pending and update.effective_message is not None:
-            origins: dict[int | str, dict[str, int]] = context.bot_data.setdefault(
-                "pending_reply_to", {}
-            )
+            origins = context.bot_data.setdefault("pending_reply_to", {})
             chat_origins = origins.setdefault(chat_id, {})
             for action in result.pending:
                 chat_origins.setdefault(action.id, update.effective_message.message_id)

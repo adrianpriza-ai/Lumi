@@ -97,7 +97,7 @@ class CodeRun:
 #: string so the regression test can run it against both stdlib shapes — the
 #: 3.14+ private constants and the older public constructor — on any single
 #: interpreter, instead of trusting whichever version happens to run the suite.
-_UUID4_SHIM = r'''
+_UUID4_SHIM = r"""
 def _make_uuid4(_uuid_module, _randbits):
     def _uuid4():
         # Stock uuid4 reads os.urandom through this module's globals; with
@@ -120,7 +120,7 @@ if "uuid" in _MODULES and "random" in _MODULES:
     _MODULES["uuid"].uuid4 = types.FunctionType(
         _uuid4_tmpl.__code__, {}, "_uuid4", None, _uuid4_tmpl.__closure__
     )
-'''
+"""
 
 
 #: The child program. It is passed with ``-c``; keep it self-contained: the
@@ -458,7 +458,9 @@ _scrub_module(types, _seen)
 
 def _make_writer(_write, _flush, _budget):
     def _out(_text):
-        _budget[0] -= len(_text)
+        # The parent measures frames in bytes, so the budget counts the same
+        # unit: a multi-byte emit costs what it costs on the wire.
+        _budget[0] -= len(_text.encode("utf-8"))
         if _budget[0] < 0:
             _budget[0] = 0
             raise ToolError("the sandbox's output budget is exhausted")
@@ -492,7 +494,7 @@ _emit = types.FunctionType(
 _API_GLOBALS["_emit"] = _emit
 
 
-def _make_rpc(_readline, _loads):
+def _make_rpc(_readline, _loads, _dumps, _cap):
     # Set once the parent says the budget is spent; every later call then
     # raises here instead of sending a request the parent can only refuse.
     spent = [False]
@@ -502,6 +504,15 @@ def _make_rpc(_readline, _loads):
             raise ToolError("arguments must be a dict")
         if spent[0]:
             raise ToolError("the call budget is already exhausted")
+        _frame = _dumps(
+            {"call": {"server": server, "tool": tool, "arguments": arguments}},
+            ensure_ascii=False,
+            default=repr,
+        )
+        if len(_frame.encode("utf-8")) > _cap:
+            # The parent refuses an oversized frame by failing the whole run;
+            # raising here costs the script one call, not the run.
+            raise ToolError("the tool call arguments were too large to send to the host")
         _emit({"call": {"server": server, "tool": tool, "arguments": arguments}})
         line = _readline()
         if not line:
@@ -517,7 +528,7 @@ def _make_rpc(_readline, _loads):
     return _rpc
 
 
-_rpc_tmpl = _make_rpc(_proto_in.readline, json.loads)
+_rpc_tmpl = _make_rpc(_proto_in.readline, json.loads, json.dumps, config.get("frame_cap", 4_000_000))
 _rpc = types.FunctionType(
     _rpc_tmpl.__code__, _API_GLOBALS, "_rpc", None, _rpc_tmpl.__closure__
 )
@@ -722,9 +733,7 @@ async def run_code(
     script. Calls past *max_calls* fail in the child without another round
     trip; a script that outlives *timeout* is killed.
     """
-    env = scrubbed_env(
-        overrides={"PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
-    )
+    env = scrubbed_env(overrides={"PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"})
     try:
         scratch = tempfile.TemporaryDirectory(prefix="lumi-codemode-")
     except OSError as exc:
@@ -834,6 +843,7 @@ async def _converse(
         "tools": list(tools),
         "output_limit": CHILD_OUTPUT_LIMIT,
         "emit_budget": MAX_FRAME_CHARS + CHILD_OUTPUT_LIMIT,
+        "frame_cap": MAX_FRAME_CHARS,
         "cpu_seconds": cpu_seconds,
     }
     process.stdin.write((json.dumps(request, ensure_ascii=False) + "\n").encode("utf-8"))
@@ -905,14 +915,15 @@ async def _converse(
                 reply = {"ok": True, "value": value}
             except Exception as exc:  # noqa: BLE001 - the script may catch this
                 reply = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-        # Same ceiling, same rule: measure the payload, then add its newline.
-        line_out = json.dumps(reply, ensure_ascii=False, default=repr)
+        # Same ceiling, same rule — in bytes, the unit every frame on this
+        # pipe is measured in: measure the payload, then add its newline.
+        line_out = json.dumps(reply, ensure_ascii=False, default=repr).encode("utf-8")
         if len(line_out) > MAX_FRAME_CHARS:
             line_out = json.dumps(
                 {"ok": False, "error": "the tool result was too large to pass to the script"},
                 ensure_ascii=False,
-            )
-        process.stdin.write((line_out + "\n").encode("utf-8"))
+            ).encode("utf-8")
+        process.stdin.write(line_out + b"\n")
         await process.stdin.drain()
         if run.calls <= max_calls:
             run.trail.append(f"{server}.{tool}")
@@ -995,7 +1006,9 @@ def _bubblewrap_command(scratch_dir: Path) -> list[str] | None:
     interpreter installed outside ``/usr`` (a pyenv, a distro package under
     ``/opt``, GitHub's tool cache) has its prefix mounted read-only as well, at
     the same path, which keeps the jail to exactly what the runtime is: no
-    host filesystem, no network, nothing writable but the scratch directory.
+    host filesystem, no network, and nothing writable anywhere — the scratch
+    directory is bound at ``/tmp`` only so the child can see it, read-only
+    like every other mount (``--remount-ro /``).
 
     Returns None — and the caller refuses to run code — when the runtime cannot
     be confined that way: no Linux, no bubblewrap, or a prefix that is too

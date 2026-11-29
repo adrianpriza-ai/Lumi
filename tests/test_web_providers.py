@@ -2229,6 +2229,20 @@ async def test_you_fetch_without_a_fetch_tool_names_the_reason(tmp_path) -> None
     assert page.markdown == "you.com advertises no fetch tool"
 
 
+async def test_you_search_without_a_search_tool_names_the_reason(tmp_path) -> None:
+    """The mirror of the fetch case above: no search tool on the endpoint, no
+    search call — and the reason names what was missing."""
+    provider = YouProvider(YouConfig(), tmp_path)
+    client = FakeYouClient()
+    provider.client = client
+
+    result = await provider.search("cats", 5)
+
+    assert not result.ok
+    assert result.error == "you.com advertises no search tool"
+    assert client.calls == []
+
+
 def test_you_payload_parsing_handles_grouped_results_and_highlights() -> None:
     from lumi.tools.web.providers.you_provider import _parse_search_payload
 
@@ -2404,6 +2418,51 @@ async def test_you_search_omits_a_window_no_bucket_can_contain(tmp_path) -> None
     await provider.search("cats", 5, days=800)
 
     assert client.calls == [{"query": "cats"}]
+
+
+async def test_you_search_does_not_route_to_a_research_tool(tmp_path) -> None:
+    """The fallback matches whole words, not substrings: a tool called
+    ``research`` contains "search" only as a substring and must not receive
+    the whole query."""
+    provider = YouProvider(YouConfig(), tmp_path)
+    client = FakeYouClient(
+        tools=[DiscoveredTool("research", "", {"query": {"type": "string"}})], reply="{}"
+    )
+    provider.client = client
+
+    result = await provider.search("cats", 5)
+
+    assert not result.ok
+    assert result.error == "you.com advertises no search tool"
+    assert client.calls == []
+
+
+async def test_you_search_still_finds_a_web_search_tool_by_word(tmp_path) -> None:
+    """Underscored names keep working once matching is by whole word:
+    ``web_search`` carries "search" as a token, so it wins the slot."""
+    provider = YouProvider(YouConfig(), tmp_path)
+    client = FakeYouClient(
+        tools=[DiscoveredTool("web_search", "", {"query": {"type": "string"}})], reply="{}"
+    )
+    provider.client = client
+
+    result = await provider.search("cats", 5)
+
+    assert result.ok
+    assert client.calls == [{"query": "cats"}]
+
+
+async def test_you_fetch_does_not_route_to_an_extractor_tool(tmp_path) -> None:
+    """The same whole-word rule for page reads: ``extractor`` is not
+    ``extract``, so the whole URL is never handed to it."""
+    provider = YouProvider(YouConfig(), tmp_path)
+    client = FakeYouClient(tools=[DiscoveredTool("extractor", "", {"url": {"type": "string"}})])
+    provider.client = client
+
+    page = await provider.fetch("https://example.com")
+
+    assert page.markdown == "you.com advertises no fetch tool"
+    assert client.calls == []
 
 
 def test_you_freshness_maps_buckets_and_iso_date_ranges() -> None:

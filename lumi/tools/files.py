@@ -183,9 +183,7 @@ it validates the path, caps the size, and shows a diff before it overwrites.
             },
             "new_string": {
                 "type": "string",
-                "description": (
-                    "edit: the replacement text. An empty string deletes old_string."
-                ),
+                "description": ("edit: the replacement text. An empty string deletes old_string."),
             },
             "replace_all": {
                 "type": "boolean",
@@ -603,8 +601,7 @@ it validates the path, caps the size, and shows a diff before it overwrites.
             if previous == content:
                 result = ToolResult(
                     text=(
-                        f"{self._display(path)} already has exactly that content; "
-                        "left it unchanged"
+                        f"{self._display(path)} already has exactly that content; left it unchanged"
                     ),
                     ok=True,
                     data={
@@ -750,9 +747,7 @@ it validates the path, caps the size, and shows a diff before it overwrites.
                 "in another call."
             )
 
-        resolved = [
-            self._resolve(raw, for_write=False, chat_id=ctx.chat_id) for raw in requested
-        ]
+        resolved = [self._resolve(raw, for_write=False, chat_id=ctx.chat_id) for raw in requested]
         # Different spellings resolve to one file (`a.md` vs `./a.md`): dedup
         # the resolved paths too, so one file is staged once and the delivery
         # count is not inflated by alias names.
@@ -778,9 +773,7 @@ it validates the path, caps the size, and shows a diff before it overwrites.
                 )
 
         count = len(paths)
-        summary = (
-            f"upload {self._display(paths[0])}" if count == 1 else f"upload {count} files"
-        )
+        summary = f"upload {self._display(paths[0])}" if count == 1 else f"upload {count} files"
         result = ToolResult(text="", ok=True, summary=summary)
         for path in deliverable:
             await self._attach(result, path, ctx.chat_id)
@@ -791,9 +784,7 @@ it validates the path, caps the size, and shows a diff before it overwrites.
             result.ok = False
             if notes:
                 prefix = "\n".join(notes)
-                result.text = (
-                    prefix + "\n" + result.text.strip() if result.text.strip() else prefix
-                )
+                result.text = prefix + "\n" + result.text.strip() if result.text.strip() else prefix
         if not result.artifacts:
             result.ok = False
             result.text = result.text.strip() or "could not stage that file for delivery"
@@ -1099,8 +1090,7 @@ def _near_match(previous: str, old: str) -> str:
                 return (
                     f"A block at line {start + 1} matches once whitespace is ignored, so "
                     "the text is there but the indentation differs. Copy it exactly:"
-                    f"{note}\n"
-                    + truncate(block, 1200)
+                    f"{note}\n" + truncate(block, 1200)
                 )
 
     # The longest line carries the most context; one pass over the file keeps

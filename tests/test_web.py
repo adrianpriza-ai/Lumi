@@ -285,6 +285,36 @@ async def test_top_up_fills_the_gap_and_never_exceeds_max_results(config) -> Non
     assert result.text.count("body") == 3
 
 
+async def test_an_all_duplicate_top_up_still_contributes_its_answer(config) -> None:
+    """A second provider whose hits are all duplicates still owns its answer.
+
+    Tavily with ``include_answer`` over an already-covered topic returns the
+    same URLs plus a synthesized summary: the dedup drops every hit, so the
+    answer must not hinge on `added` new ones.
+    """
+    first = StubProvider(
+        "firecrawl",
+        search_result=SearchResult(query="hi", provider="firecrawl", hits=_hits("https://a")),
+    )
+    second = StubProvider(
+        "tavily",
+        search_result=SearchResult(
+            query="hi",
+            provider="tavily",
+            answer="the synthesized answer",
+            hits=_hits("https://a"),
+        ),
+    )
+    tool = make_tool(config, first, second)
+
+    result = await tool.invoke({"action": "search", "query": "hi"}, None)
+
+    assert result.ok
+    assert result.data["hits"] == 1  # the duplicate hit was dropped
+    assert "the synthesized answer" in result.text
+    assert result.data["provider"] == "firecrawl"  # the label stays keyed on new hits
+
+
 async def test_a_floor_above_the_ceiling_does_not_keep_calling_providers(config) -> None:
     """``min_results`` cannot push a search past ``max_results``."""
     first = StubProvider(

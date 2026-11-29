@@ -11,9 +11,10 @@ import json
 import pytest
 from conftest import FakeLLM, make_reply, make_store
 
-from lumi.agent import APPROVAL_TTL_SECONDS, Agent, TurnHooks
+from lumi.agent import APPROVAL_TTL_SECONDS, SAFE_MODE_NOTE, Agent, TurnHooks
 from lumi.llm.base import LLMError
 from lumi.llm.catalog import CatalogError
+from lumi.llm.openai_compat import SanitizedReply
 from lumi.memory import History
 from lumi.personality import Personality
 from lumi.tools import build_registry
@@ -1849,3 +1850,207 @@ async def test_agent_switches_to_safe_mode_on_security_rejection(config) -> None
     conv = agent.conversation(CHAT)
     assert conv.safe_mode
     assert "Who I am" in llm.calls[1][0]["content"]
+
+
+# --------------------------------------------------------------------------- #
+# the sticky security ladder and the safe-mode note
+# --------------------------------------------------------------------------- #
+
+
+class FlakySecurityLLM(FakeLLM):
+    """Hits the upstream security filter on the first call — and on every call
+    with *always_reject* — then gets through with the neutral persona."""
+
+    def __init__(self, always_reject: bool = False) -> None:
+        super().__init__([])
+        self.always_reject = always_reject
+
+    async def complete(self, messages, *, tools=None, on_delta=None):
+        self.calls.append([dict(m) for m in messages])
+        if self.always_reject or len(self.calls) == 1:
+            raise LLMError("Inappropriate input/output rejected for security reasons: code 18")
+        return make_reply("safe response")
+
+
+class StickyLLM(FakeLLM):
+    """A FakeLLM with the OpenAI-compatible client's sticky-security extension.
+
+    Records the ``security_mode`` each call arrived with (``None`` when the
+    agent sent none) and can hand back replies that name the sanitization mode
+    that won, the way :class:`~lumi.llm.openai_compat.SanitizedReply` does.
+    """
+
+    def __init__(self, replies) -> None:
+        super().__init__(replies)
+        self.modes_seen: list[str | None] = []
+
+    async def complete(self, messages, *, tools=None, on_delta=None, security_mode=None):
+        self.modes_seen.append(security_mode)
+        return await super().complete(messages, tools=tools, on_delta=on_delta)
+
+
+class StoreThenRejectLLM(StickyLLM):
+    """One reply that stores a sanitization mode, then a hard security wall:
+    every call after the scripted ones ends the way a fully failed ladder does."""
+
+    def __init__(self) -> None:
+        super().__init__([SanitizedReply(text="a", security_sanitization_mode="neutral_system")])
+
+    async def complete(self, messages, *, tools=None, on_delta=None, security_mode=None):
+        # StickyLLM records the mode when it answers; the wall path records it
+        # here, since there is no answer to delegate with.
+        if self.index >= len(self.replies):
+            self.modes_seen.append(security_mode)
+            raise LLMError("Inappropriate input/output rejected for security reasons: code 18")
+        return await super().complete(messages, tools=tools, on_delta=on_delta)
+
+
+async def test_the_winning_sanitization_mode_is_stored_and_reused(config) -> None:
+    """A reply that names the mode that beat the rejection is remembered on the
+    conversation, and the next call in the same chat starts there."""
+    llm = StickyLLM(
+        [
+            SanitizedReply(text="first", security_sanitization_mode="neutral_system"),
+            SanitizedReply(text="second", security_sanitization_mode="neutral_system"),
+        ]
+    )
+    agent = make_agent(config, [], llm=llm)
+
+    await agent.handle(CHAT, "one")
+    await agent.handle(CHAT, "two")
+
+    assert agent.conversation(CHAT).security_sanitization_mode == "neutral_system"
+    # The first call sent nothing (nothing was stored yet); the second sent it.
+    assert llm.modes_seen == [None, "neutral_system"]
+
+
+async def test_the_stored_mode_updates_when_a_new_one_wins(config) -> None:
+    llm = StickyLLM(
+        [
+            SanitizedReply(text="a", security_sanitization_mode="neutral_system"),
+            SanitizedReply(text="b", security_sanitization_mode="minimal_system"),
+            SanitizedReply(text="c", security_sanitization_mode="minimal_system"),
+        ]
+    )
+    agent = make_agent(config, [], llm=llm)
+
+    await agent.handle(CHAT, "one")
+    await agent.handle(CHAT, "two")
+    await agent.handle(CHAT, "three")
+
+    assert agent.conversation(CHAT).security_sanitization_mode == "minimal_system"
+    assert llm.modes_seen == [None, "neutral_system", "minimal_system"]
+
+
+async def test_the_stored_mode_is_cleared_when_the_plain_prompt_works_again(config) -> None:
+    """A reply without a winning mode — the unmodified prompt was accepted —
+    retires the stored one instead of letting it shadow the real persona."""
+    llm = StickyLLM(
+        [
+            SanitizedReply(text="a", security_sanitization_mode="neutral_system"),
+            make_reply("b"),
+            make_reply("c"),
+        ]
+    )
+    agent = make_agent(config, [], llm=llm)
+
+    await agent.handle(CHAT, "one")
+    await agent.handle(CHAT, "two")
+    await agent.handle(CHAT, "three")
+
+    assert agent.conversation(CHAT).security_sanitization_mode is None
+    assert llm.modes_seen == [None, "neutral_system", None]
+
+
+async def test_the_stored_mode_stays_per_conversation(config) -> None:
+    """Sanitization is a fact about one chat's content: another conversation —
+    fresh state by construction — starts with nothing stored and sends nothing."""
+    llm = StickyLLM(
+        [
+            SanitizedReply(text="a", security_sanitization_mode="neutral_system"),
+            make_reply("b"),
+        ]
+    )
+    agent = make_agent(config, [], llm=llm)
+
+    await agent.handle(CHAT, "one")
+    await agent.handle(4321, "two")
+
+    assert agent.conversation(CHAT).security_sanitization_mode == "neutral_system"
+    assert agent.conversation(4321).security_sanitization_mode is None
+    assert llm.modes_seen == [None, None]
+
+
+async def test_reload_clears_the_stored_mode_with_the_persona(config) -> None:
+    """The mode belonged to the persona that was sanitized away; /reload brings
+    the real one back, so the stale mode must not shadow it."""
+    llm = StickyLLM([SanitizedReply(text="a", security_sanitization_mode="neutral_system")])
+    agent = make_agent(config, [], llm=llm)
+    await agent.handle(CHAT, "one")
+    assert agent.conversation(CHAT).security_sanitization_mode == "neutral_system"
+
+    agent.reload()
+
+    assert agent.conversation(CHAT).security_sanitization_mode is None
+
+
+async def test_safe_mode_tells_the_chat_what_happened(config) -> None:
+    """Dropping the persona is not silent: the note goes into the conversation
+    and the transcript, and the step feed announces it — on a turn that then
+    succeeds."""
+    llm = FlakySecurityLLM()
+    steps: list[tuple[str, str]] = []
+
+    async def on_step(kind: str, detail: str) -> None:
+        steps.append((kind, detail))
+
+    agent = make_agent(config, [], llm=llm)
+    result = await agent.handle(CHAT, "hello", hooks=TurnHooks(on_step=on_step))
+
+    assert result.ok
+    assert result.text == "safe response"
+    messages = agent.conversation(CHAT).messages
+    assert {"role": "user", "content": SAFE_MODE_NOTE} in messages
+    dialogue = History(config.history_dir).recent_dialogue(CHAT)
+    assert {"role": "user", "content": SAFE_MODE_NOTE} in dialogue.messages
+    assert ("safe_mode", "") in steps
+
+
+async def test_the_safe_mode_note_survives_a_failed_retry(config) -> None:
+    """The same note is what the owner is left with when even the neutral
+    persona cannot get through: the turn errors, but the record of why stands."""
+    llm = FlakySecurityLLM(always_reject=True)
+    steps: list[tuple[str, str]] = []
+
+    async def on_step(kind: str, detail: str) -> None:
+        steps.append((kind, detail))
+
+    agent = make_agent(config, [], llm=llm)
+    result = await agent.handle(CHAT, "hello", hooks=TurnHooks(on_step=on_step))
+
+    assert not result.ok
+    assert "security reasons" in result.error
+    messages = agent.conversation(CHAT).messages
+    assert {"role": "user", "content": SAFE_MODE_NOTE} in messages
+    dialogue = History(config.history_dir).recent_dialogue(CHAT)
+    assert {"role": "user", "content": SAFE_MODE_NOTE} in dialogue.messages
+    assert ("safe_mode", "") in steps
+
+
+async def test_safe_mode_clears_a_stored_mode_that_stopped_working(config) -> None:
+    """The stored mode went out first and did not hold: when the whole ladder
+    fails and safe mode takes over, the stale record must not survive it."""
+    llm = StoreThenRejectLLM()
+    agent = make_agent(config, [], llm=llm)
+    await agent.handle(CHAT, "one")
+    assert agent.conversation(CHAT).security_sanitization_mode == "neutral_system"
+
+    result = await agent.handle(CHAT, "two")
+
+    assert not result.ok
+    conv = agent.conversation(CHAT)
+    assert conv.safe_mode
+    assert conv.security_sanitization_mode is None
+    # Turn two's model call rode the stored mode; the safe-mode retry, made
+    # after the record was voided, went out without it.
+    assert llm.modes_seen == [None, "neutral_system", None]

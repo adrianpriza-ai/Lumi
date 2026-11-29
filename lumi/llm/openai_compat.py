@@ -36,6 +36,7 @@ import asyncio
 import json
 import re
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
@@ -84,6 +85,25 @@ class _StreamBroken(LLMError):
     """
 
 
+@dataclass(slots=True)
+class SanitizedReply(LLMReply):
+    """A reply that records which prompt sanitization made it possible.
+
+    :meth:`OpenAICompatClient._try_security_fallback` may have to rewrite the
+    request — retry it plain, or step down through sanitized copies of the
+    messages — before a security rejection lets go. When a sanitized copy is
+    the one that got through, the reply carries the mode that worked, so the
+    caller can store it per conversation and send it back as *security_mode*
+    on the next call: the ladder then starts there instead of burning the
+    blind retries and the other variants again. ``None`` means the request
+    went through unmodified — including the case where a stored mode is a
+    no-op under the current payload, so the plain request went out and was
+    accepted again.
+    """
+
+    security_sanitization_mode: str | None = None
+
+
 _DETRIGGER_MAP = {
     re.compile(r"\bastolfo\b", re.IGNORECASE): "a cheerful knight companion",
     re.compile(r"阿斯托尔福"): "cheerful companion",
@@ -110,9 +130,7 @@ def _sanitize_system_prompt(content: str) -> str:
     return neutral_voice
 
 
-def _sanitize_messages(
-    messages: list[dict[str, Any]], mode: str
-) -> list[dict[str, Any]]:
+def _sanitize_messages(messages: list[dict[str, Any]], mode: str) -> list[dict[str, Any]]:
     """Produce a sanitized variant of *messages* according to *mode*."""
     if not messages:
         return messages
@@ -473,12 +491,19 @@ class OpenAICompatClient(LLMClient):
         variants: list[dict[str, Any]],
         on_delta: Callable[[str, str], Awaitable[None]] | None = None,
         state: _StreamState | None = None,
-    ) -> tuple[Any | None, BaseException | None, bool]:
+        sticky_mode: str | None = None,
+        sticky_tried: bool = False,
+    ) -> tuple[Any | None, BaseException | None, bool, str | None]:
         """Call the endpoint on one key, stepping down *variants* as it refuses.
 
-        Returns ``(completion, failure, retryable)``. ``completion`` is set only
-        on success; ``failure`` carries the last error, which is the most
-        informative one because it names the parameter that finally stuck.
+        Returns ``(completion, failure, retryable, sanitization_mode)``.
+        ``completion`` is set only on success; ``failure`` carries the last
+        error, which is the most informative one because it names the
+        parameter that finally stuck. ``sanitization_mode`` is set only when a
+        sanitized request is the one that got through — any variant, when the
+        stored mode's payload rides them all (*sticky_tried*), or a variant
+        the security fallback ladder landed on (see
+        :meth:`_try_security_fallback`).
 
         With *on_delta* each attempt streams instead. A rejection still
         arrives at ``create`` — before a single token exists — so the ladder
@@ -504,18 +529,29 @@ class OpenAICompatClient(LLMClient):
                         _dropped(params),
                     )
                     continue
-                if is_security_rejection(exc) and getattr(self.config, "content_filter_fallback", True):
-                    fallback_comp, fallback_exc = await self._try_security_fallback(
-                        key, params, exc, on_delta, state
+                if is_security_rejection(exc) and getattr(
+                    self.config, "content_filter_fallback", True
+                ):
+                    if sticky_tried and index == 0 and index + 1 < len(variants):
+                        # The stored payload went out first and was refused:
+                        # step down through the parameter variants — which
+                        # carry the same sanitized messages — before letting
+                        # the fallback spend its retries on it.
+                        continue
+                    fallback_comp, fallback_exc, won_mode = await self._try_security_fallback(
+                        key, params, exc, on_delta, state, sticky_mode, sticky_tried
                     )
                     if fallback_comp is not None:
-                        return fallback_comp, None, False
+                        return fallback_comp, None, False, won_mode
                     if fallback_exc is not None:
                         exc = fallback_exc
-                return None, exc, is_retryable(exc)
+                return None, exc, is_retryable(exc), None
             if index:
                 log.info("endpoint accepted the request once %s was dropped", _dropped(params))
-            return completion, None, False
+            # With the stored payload riding every variant, any accepted
+            # variant is a sanitized one, so the mode is reported wherever the
+            # request finally went through.
+            return completion, None, False, sticky_mode if sticky_tried else None
         raise LLMError("no parameter variant left to try")  # pragma: no cover
 
     async def _try_security_fallback(
@@ -525,23 +561,40 @@ class OpenAICompatClient(LLMClient):
         original_exc: Exception,
         on_delta: Callable[[str, str], Awaitable[None]] | None = None,
         state: _StreamState | None = None,
-    ) -> tuple[Any | None, Exception | None]:
-        """Progressively step down/sanitize the prompt when provider rejects for security/content reasons."""
+        sticky_mode: str | None = None,
+        sticky_tried: bool = False,
+    ) -> tuple[Any | None, Exception | None, str | None]:
+        """Progressively step down/sanitize the prompt when provider rejects for security/content reasons.
+
+        Returns ``(completion, failure, sanitization_mode)``: *sanitization_mode*
+        names the mode that got a sanitized copy through, so the caller can
+        store it and hand it back as *sticky_mode* next time — where it rides
+        every parameter variant, and this ladder only runs when it stops
+        working. *sticky_tried* says the failed request already carried the
+        stored payload: the resamples below are that payload's transient-retry
+        chances and success retains the mode, while the mode walk skips it as
+        already tried.
+        """
         messages = params.get("messages")
         if not messages or (state is not None and state.sent_text):
-            return None, original_exc
+            return None, original_exc, None
 
         endpoint = _redact_url(self.config.base_url_of())
         last_exc: Exception = original_exc
 
         # Upstream "Inappropriate input/output rejected for security reasons"
         # often triggers on the model's sampled *output* (due to temperature > 0)
-        # or on probabilistic moderation. A transient retry of the exact
-        # same prompt often succeeds because different output tokens are sampled,
-        # preserving the user's custom personality intact.
+        # or on probabilistic moderation. A transient retry of the exact same
+        # request often succeeds because different output tokens are sampled.
+        # When the failed request carried the stored sanitization, these two
+        # resamples are that mode's second chance — stepping straight to a
+        # stronger mode would degrade the persona further than a transient
+        # rejection warrants — and success keeps it stored. Otherwise the plain
+        # prompt is what gets resampled, and success reports None, retiring a
+        # stored mode that changed nothing under the current payload.
         for retry in range(2):
             log.info(
-                "%s rejected for security reasons; retrying original prompt (%d/2)...",
+                "%s rejected for security reasons; retrying the same request (%d/2)...",
                 endpoint,
                 retry + 1,
             )
@@ -553,20 +606,25 @@ class OpenAICompatClient(LLMClient):
                         key, params, on_delta, state if state is not None else _StreamState()
                     )
                 log.info(
-                    "endpoint accepted original prompt on security retry %d without modification",
+                    "endpoint accepted the request on security retry %d without modification",
                     retry + 1,
                 )
-                return completion, None
+                return completion, None, sticky_mode if sticky_tried else None
             except _StreamBroken:
                 raise
             except Exception as exc:  # noqa: BLE001
                 if not is_security_rejection(exc):
-                    return None, exc
+                    return None, exc, None
                 last_exc = exc
 
         modes = ("detrigger", "neutral_system", "minimal_system", "strip_system")
 
         for mode in modes:
+            if mode == sticky_mode:
+                # The stored payload already went out — it rode the failed
+                # request and had its resamples above — so walking into it
+                # again would only buy one guaranteed failure.
+                continue
             sanitized = _sanitize_messages(messages, mode)
             if sanitized == messages:
                 continue
@@ -585,16 +643,18 @@ class OpenAICompatClient(LLMClient):
                     completion = await self._stream(
                         key, candidate, on_delta, state if state is not None else _StreamState()
                     )
-                log.info("endpoint accepted the request after %s sanitization", mode.replace("_", " "))
-                return completion, None
+                log.info(
+                    "endpoint accepted the request after %s sanitization", mode.replace("_", " ")
+                )
+                return completion, None, mode
             except _StreamBroken:
                 raise
             except Exception as exc:  # noqa: BLE001
                 if not is_security_rejection(exc):
-                    return None, exc
+                    return None, exc, None
                 last_exc = exc
 
-        return None, last_exc
+        return None, last_exc, None
 
     async def _stream(
         self,
@@ -717,7 +777,20 @@ class OpenAICompatClient(LLMClient):
         *,
         tools: list[dict[str, Any]] | None = None,
         on_delta: Callable[[str, str], Awaitable[None]] | None = None,
+        security_mode: str | None = None,
     ) -> LLMReply:
+        """One round trip; extends :meth:`LLMClient.complete` with *security_mode*.
+
+        *security_mode* is the sanitization mode that got a past security
+        rejection through for this caller (:attr:`SanitizedReply.
+        security_sanitization_mode` of an earlier reply). When one is stored,
+        its sanitized copy rides every parameter variant and is the request
+        that goes out first — one request, no blind retries, no walk through
+        the other variants — and if it stops working the ladder runs again
+        and the reply reports the new winner. It rides along to the
+        ``[llm.vision]`` sub-client too, so the stored mode follows the
+        conversation whichever route serves it.
+        """
         if not self._pool:
             raise LLMError(
                 f"{self.config.api_key_env} is not set. Put it in .env, or point "
@@ -727,10 +800,34 @@ class OpenAICompatClient(LLMClient):
         if self.vision is not None and has_image_part(messages):
             # [llm.vision] owns this request: separate endpoint and key. The
             # sub-client does its own retries and error explanation,
-            # naming its own endpoint — which is the point of the route.
-            return await self.vision.complete(messages, tools=tools, on_delta=on_delta)
+            # naming its own endpoint — which is the point of the route. The
+            # stored mode rides along, but only when one is stored: the
+            # parameter is this adapter's extension, not every client's.
+            vision_kwargs = {"security_mode": security_mode} if security_mode else {}
+            return await self.vision.complete(
+                messages, tools=tools, on_delta=on_delta, **vision_kwargs
+            )
 
         variants = self._variants(self._params(messages, tools))
+        # The stored sanitization mode goes out first: this conversation's
+        # content was rejected before, so the original persona is not worth a
+        # request until the stored mode stops working — and when it does, the
+        # ladder inside _try walks again from the top and the reply reports
+        # the new winner. A no-op under the current payload (nothing left to
+        # detrigger, no system message to rewrite) changes nothing and is
+        # skipped, leaving the ordinary request in place.
+        sticky_tried = False
+        if security_mode and getattr(self.config, "content_filter_fallback", True):
+            sanitized = _sanitize_messages(messages, security_mode)
+            if sanitized is not messages:
+                # One sanitized copy shared by EVERY parameter variant, not
+                # just the richest one: a mode that won behind a parameter
+                # step-down would otherwise ride variants[0] alone, 400 on the
+                # rejected parameter next turn, and hand the request to the
+                # unsanitized original — re-running the whole ladder on
+                # exactly the reasoning configs this adapter targets.
+                variants = [dict(variant, messages=sanitized) for variant in variants]
+                sticky_tried = True
         # Remember which model this call went out under so a failure can name
         # it and point at the config line that fixes the common mistakes.
         self._last_request = (
@@ -751,8 +848,8 @@ class OpenAICompatClient(LLMClient):
             stop_after_key = False
             while True:
                 try:
-                    completion, raw_error, retryable = await self._try(
-                        key, variants, on_delta, state
+                    completion, raw_error, retryable, mode = await self._try(
+                        key, variants, on_delta, state, security_mode, sticky_tried
                     )
                 except _StreamBroken as exc:
                     # Text is already on its way out, so the ladder stops
@@ -773,7 +870,7 @@ class OpenAICompatClient(LLMClient):
                         empty = True
                     else:
                         try:
-                            parsed = self._parse(completion)
+                            parsed = self._parse(completion, security_mode=mode)
                         except LLMError as parse_error:
                             # A 200 with no choices (seen on some proxies mid-
                             # degradation) must go through the same ladder as
@@ -952,7 +1049,7 @@ class OpenAICompatClient(LLMClient):
         message = str(failure).lower()
         return "temperature" in message or "max_completion_tokens" in message
 
-    def _parse(self, completion: Any) -> LLMReply:
+    def _parse(self, completion: Any, *, security_mode: str | None = None) -> SanitizedReply:
         choices = getattr(completion, "choices", None) or []
         if not choices:
             raise LLMError("the model returned no choices")
@@ -999,12 +1096,13 @@ class OpenAICompatClient(LLMClient):
             if thinking:
                 usage[USAGE_REASONING] = int(thinking)
 
-        return LLMReply(
+        return SanitizedReply(
             text=text,
             reasoning=trace,
             tool_calls=calls,
             finish_reason=getattr(choices[0], "finish_reason", "") or "",
             usage=usage,
+            security_sanitization_mode=security_mode,
         )
 
     def describe(self) -> str:
@@ -1019,4 +1117,4 @@ def _dropped(params: dict[str, Any]) -> str:
     return ", ".join(optional) or "the optional parameters"
 
 
-__all__ = ["OpenAICompatClient"]
+__all__ = ["OpenAICompatClient", "SanitizedReply"]

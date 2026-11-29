@@ -190,10 +190,18 @@ def reported_context_limit(exc: BaseException) -> int:
 #: Substrings and codes that mean an upstream provider rejected the request
 #: due to content moderation, sensitive words, or safety policy (such as
 #: SenseNova / MiniMax code 18, OpenAI content_policy_violation, etc.).
+#:
+#: The bare "security reasons" is kept for recall — providers also flag with
+#: it ("flagged for security reasons", "blocked for security reasons",
+#: "denied for security reasons") — but it is the one ambiguous entry: the
+#: same phrase closes account and credential failures ("your account was
+#: locked for security reasons"). Those are excluded by the account-wording
+#: guard in :func:`_matches_security_hint` rather than by dropping the
+#: phrase, which would let real moderation rejections skip the sanitization
+#: ladder and safe mode entirely.
 _SECURITY_REJECTION_HINTS = (
     "inappropriate input/output rejected",
     "rejected for security reasons",
-    "security reasons",
     "content_filter",
     "content filter",
     "content_policy_violation",
@@ -208,7 +216,37 @@ _SECURITY_REJECTION_HINTS = (
     "'code': 18",
     '"code": "18"',
     '"code": 18',
+    "security reasons",
 )
+
+#: Words that mark the *account* half of "… for security reasons": a message
+#: pairing the ambiguous phrase with one of these describes a credential,
+#: sign-in or billing failure, not moderation. Matched on word boundaries — a
+#: plain substring would let "locked" fire inside "blocked" and veto a real
+#: moderation phrasing like "request blocked for security reasons". Only
+#: bites when "security reasons" is the sole hint that matched — an
+#: unambiguous one (a content_filter code, "risk control", …) always wins.
+_ACCOUNT_CONTEXT_RE = re.compile(
+    r"\b(?:account|locked|sign-in|sign in|password|api[ _-]?key|credentials"
+    r"|subscription|billing)\b"
+)
+
+
+def _matches_security_hint(message: str) -> bool:
+    """Whether a lowercased error message names a moderation rejection.
+
+    Substring net over :data:`_SECURITY_REJECTION_HINTS`, with one negative
+    guard: when the bare "security reasons" is the only hint that matched and
+    the message also carries account or authentication wording, the message
+    means what it says about the account — not moderation.
+    """
+    matched = [hint for hint in _SECURITY_REJECTION_HINTS if hint in message]
+    if matched != ["security reasons"]:
+        # Empty, or an unambiguous hint decided it.
+        return bool(matched)
+    # The bare ambiguous phrase is the only match: account or credential
+    # wording in the same message means this is not moderation.
+    return not _ACCOUNT_CONTEXT_RE.search(message)
 
 
 def is_security_rejection(exc: BaseException) -> bool:
@@ -216,7 +254,11 @@ def is_security_rejection(exc: BaseException) -> bool:
 
     Matches SenseNova / MiniMax code 18 ('Inappropriate input/output rejected
     for security reasons'), OpenAI content_policy_violation, and similar
-    provider-level safety/moderation filters.
+    provider-level safety/moderation filters. The bare "security reasons"
+    phrasing counts too — providers flag with it ("flagged for security
+    reasons") — but not when the message pairs it with account or credential
+    wording ("your account was locked for security reasons"), which is an
+    ordinary failure no fallback ladder should run for.
     """
     body = getattr(exc, "body", None)
     if isinstance(body, dict):
@@ -226,7 +268,7 @@ def is_security_rejection(exc: BaseException) -> bool:
             if code == "18" or "content_filter" in code or "policy" in code:
                 return True
             msg = str(err.get("message") or "").lower()
-            if any(hint in msg for hint in _SECURITY_REJECTION_HINTS):
+            if _matches_security_hint(msg):
                 return True
 
     code = getattr(exc, "code", None)
@@ -234,7 +276,7 @@ def is_security_rejection(exc: BaseException) -> bool:
         return True
 
     message = str(exc).lower()
-    return any(hint in message for hint in _SECURITY_REJECTION_HINTS)
+    return _matches_security_hint(message)
 
 
 __all__ = [

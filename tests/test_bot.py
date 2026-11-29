@@ -22,7 +22,7 @@ from telegram import Bot, Chat, InaccessibleMessage, Message, TextQuote, Update,
 from telegram.error import TelegramError
 
 from lumi import __version__
-from lumi.agent import Agent
+from lumi.agent import APPROVAL_TTL_SECONDS, Agent
 from lumi.bot import (
     CB_NO,
     CB_OK,
@@ -710,9 +710,7 @@ async def test_tapping_run_it_actually_runs_the_command(config) -> None:
     )
     await application.initialize()
     try:
-        await application.process_update(
-            make_update(bot, "clean up the workspace", message_id=101)
-        )
+        await application.process_update(make_update(bot, "clean up the workspace", message_id=101))
         keyboard = next(m["reply_markup"] for m in bot.sent if m.get("reply_markup"))
         approve = keyboard.inline_keyboard[0][0]
         await application.process_update(make_callback(bot, approve.callback_data))
@@ -723,6 +721,114 @@ async def test_tapping_run_it_actually_runs_the_command(config) -> None:
     answer = next(m for m in bot.sent if "it printed approved" in m.get("text", ""))
     assert answer["reply_to_message_id"] == 101
     assert not agent.conversation(42).pending  # the queue was drained
+
+
+async def test_a_repaused_approval_card_replies_to_the_requester(config) -> None:
+    """A fresh card drawn when approving one action pauses the turn again is
+    threaded to the requester's original message, not to the button tap."""
+    application, bot, agent = build(
+        config,
+        [
+            make_reply("", [("c1", "run_shell", {"command": "rm -rf workspace/tmp"})]),
+            make_reply("", [("c2", "run_shell", {"command": "rm -rf workspace/out"})]),
+        ],
+    )
+    await application.initialize()
+    try:
+        await application.process_update(make_update(bot, "clean up the workspace", message_id=101))
+        keyboard = next(m["reply_markup"] for m in bot.sent if m.get("reply_markup"))
+        approve = keyboard.inline_keyboard[0][0]
+        bot._sent.clear()
+        await application.process_update(make_callback(bot, approve.callback_data))
+    finally:
+        await application.shutdown()
+
+    cards = [m for m in bot.sent if m.get("reply_markup")]
+    assert len(cards) == 1, "the continuation paused again and drew a fresh card"
+    assert cards[0]["reply_to_message_id"] == 101
+
+
+async def test_an_expired_approval_loses_its_reply_origin_on_the_next_turn(config) -> None:
+    """An approval the owner never answers expires on the agent's side — the
+    TTL cancels it with no tap, so nothing routes through _resolve and nothing
+    pops its origin. The next turn reconciles the origins against what is
+    actually still waiting, or the chat's map grows until /reset."""
+    application, bot, agent = build(
+        config,
+        [
+            make_reply("", [("c1", "run_shell", {"command": "rm -rf workspace/tmp"})]),
+            make_reply("just chatting"),
+        ],
+    )
+    await application.initialize()
+    try:
+        await application.process_update(make_update(bot, "clean up the workspace", message_id=101))
+        action_id = agent.conversation(CHAT).pending[0].id
+        assert application.bot_data["pending_reply_to"][CHAT] == {action_id: 101}
+
+        # Expire it the way the agent does: past the TTL, cancelled by the
+        # agent's own expiry pass — no tap, no _resolve.
+        agent.conversation(CHAT).pending[0].created -= APPROVAL_TTL_SECONDS + 60
+        agent._expire_approvals()
+        assert not agent.conversation(CHAT).pending
+        await application.process_update(make_update(bot, "hello again", message_id=102))
+    finally:
+        await application.shutdown()
+
+    assert action_id not in application.bot_data.get("pending_reply_to", {}).get(CHAT, {})
+
+
+async def test_a_still_pending_approval_keeps_its_reply_origin(config) -> None:
+    """Reconciling drops only ids that are no longer pending: an action still
+    waiting keeps the origin it was raised with, even once another turn started."""
+    application, bot, agent = build(
+        config,
+        [
+            make_reply(
+                "",
+                [
+                    ("c1", "run_shell", {"command": "rm -rf workspace/tmp"}),
+                    ("c2", "run_shell", {"command": "chmod -R 700 workspace/out"}),
+                ],
+            ),
+            make_reply("noted"),
+        ],
+    )
+    await application.initialize()
+    try:
+        await application.process_update(make_update(bot, "clean up and lock down", message_id=101))
+        pending = list(agent.conversation(CHAT).pending)
+        assert len(pending) == 2
+
+        # Only the first action expires; the second stays unanswered.
+        pending[0].created -= APPROVAL_TTL_SECONDS + 60
+        agent._expire_approvals()
+        await application.process_update(make_update(bot, "hello again", message_id=102))
+    finally:
+        await application.shutdown()
+
+    origins = application.bot_data["pending_reply_to"][CHAT]
+    assert pending[0].id not in origins
+    assert origins[pending[1].id] == 101, "the survivor keeps its original origin"
+
+
+async def test_reset_still_clears_the_reply_origins(config) -> None:
+    """The origins map is not agent state; /reset must empty the chat's slice
+    of it directly, pending actions included."""
+    application, bot, agent = build(
+        config,
+        [make_reply("", [("c1", "run_shell", {"command": "rm -rf workspace/tmp"})])],
+    )
+    await application.initialize()
+    try:
+        await application.process_update(make_update(bot, "clean up the workspace", message_id=101))
+        assert agent.conversation(CHAT).pending
+        assert application.bot_data["pending_reply_to"][CHAT]
+        await application.process_update(make_update(bot, "/reset", message_id=102))
+    finally:
+        await application.shutdown()
+
+    assert CHAT not in application.bot_data.get("pending_reply_to", {})
 
 
 async def test_tapping_cancel_declines_the_command(config) -> None:
@@ -3488,6 +3594,44 @@ async def test_reply_falls_back_to_bot_send_message_when_message_reply_raises_ba
     assert bot.sent[0]["text"] == "still delivered to chat"
 
 
+async def test_reply_html_falls_back_to_bot_send_message_when_reply_target_is_gone() -> None:
+    """When the reply target is gone (deleted message, expired approval), the
+    card still lands in the chat — without the reply header, sent once."""
+    from telegram.error import BadRequest
+
+    from lumi.bot import reply_html
+
+    class DeletedMessageBot(FakeBot):
+        async def send_message(self, chat_id: Any, text: str, **kwargs: Any) -> Any:
+            if kwargs.get("reply_to_message_id") is not None:
+                raise BadRequest("Message to be replied not found")
+            return await super().send_message(chat_id, text, **kwargs)
+
+    bot = DeletedMessageBot()
+    update = make_update(bot, "hello")
+
+    await reply_html(update, "<b>still delivered to chat</b>", reply_to_message_id=101)
+    assert len(bot.sent) == 1, "the fallback delivers once, not twice"
+    assert bot.sent[0]["text"] == "&lt;b&gt;still delivered to chat&lt;/b&gt;"
+    assert "reply_to_message_id" not in bot.sent[0]
+
+
+async def test_reply_html_threads_to_a_live_reply_target() -> None:
+    """With the reply target still around, nothing changes: the send carries
+    reply_to_message_id and stays formatted."""
+    from telegram.constants import ParseMode
+
+    from lumi.bot import reply_html
+
+    bot = FakeBot()
+    update = make_update(bot, "hello")
+
+    await reply_html(update, "<b>waiting on you</b>", reply_to_message_id=101)
+    assert len(bot.sent) == 1
+    assert bot.sent[0]["reply_to_message_id"] == 101
+    assert bot.sent[0]["parse_mode"] == ParseMode.HTML
+
+
 async def test_an_approved_run_shows_up_in_the_step_list(config) -> None:
     """The tap on "run it" runs the tool — the step feed from the paused turn
     is reused and annotated with (approved) in-place via edits, so the step
@@ -3530,9 +3674,7 @@ async def test_slash_approve_command_shows_up_in_the_step_list(config) -> None:
     )
     await application.initialize()
     try:
-        await application.process_update(
-            make_update(bot, "clean up the workspace", message_id=101)
-        )
+        await application.process_update(make_update(bot, "clean up the workspace", message_id=101))
         bot._sent.clear()
         bot._edits.clear()
         await application.process_update(make_update(bot, "/approve", message_id=102))
@@ -3653,16 +3795,19 @@ async def test_config_shows_the_resolved_settings(config) -> None:
     assert "group mode: mention" in body
     assert "upload retention: 7d groups / 30d personal" in body
     assert "workspace" in body
+    assert "content filter fallback: on" in body
 
 
 async def test_config_reflects_live_toggles(config) -> None:
     """The view reads the same config object the handlers mutate."""
     config.llm.show_reasoning = False
+    config.llm.content_filter_fallback = False
     config.bot.group_reply_mode = "always"
     bot, _ = await send(config, [], "/config")
     body = texts(bot)
     assert "live steps in chat: off" in body
     assert "group mode: always" in body
+    assert "content filter fallback: off" in body
 
 
 async def test_config_memory_cap_is_the_limit_the_agent_uses(config) -> None:

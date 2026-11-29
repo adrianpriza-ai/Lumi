@@ -94,9 +94,7 @@ def _relocated_prefix() -> tuple[Path, Path]:
         # A directory we cannot list cannot host our runtime either.
         with suppress(OSError):
             bases.extend(
-                child
-                for child in top.iterdir()
-                if child.is_dir() and _outside_runtime_trees(child)
+                child for child in top.iterdir() if child.is_dir() and _outside_runtime_trees(child)
             )
         for base in bases:
             try:

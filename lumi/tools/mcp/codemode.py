@@ -33,6 +33,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+import keyword
 import re
 import time
 from dataclasses import dataclass, field
@@ -43,6 +44,7 @@ from ...util.net import validate_fetch_url
 from ...util.text import fence_untrusted, truncate
 from ..base import NeedsApproval, Tool, ToolContext, ToolError, ToolResult
 from ..safety import Mode, parse_mode
+from .oauth import MCPOAuthLoginRequired
 from .sandbox import run_code
 from .servers import (
     DiscoveredTool,
@@ -51,6 +53,7 @@ from .servers import (
     ServerSpec,
     _try_json,
 )
+from .trust import MCPTrustError
 
 #: Cap on a ``search`` body. A catalog of hundreds of tools must not fill the
 #: window; the model narrows with a query or a server filter instead.
@@ -90,11 +93,12 @@ CHECK_BACKOFF_SECONDS = 0.5
 #: A URL anywhere inside a string argument. Any scheme is matched, not only
 #: http(s): ``validate_fetch_url`` refuses the schemes a fetcher must not
 #: follow, so ``file:///etc/passwd`` is caught too. The protocol-relative form
-#: requires a host-shaped prefix, so ordinary ``a//b`` path text is not read as
-#: a URL.
+#: requires a host-shaped prefix — an optional ``user@`` before it names the
+#: same address and must not hide the host — so ordinary ``a//b`` path text is
+#: not read as a URL.
 _URL_PATTERN = re.compile(
     r"[A-Za-z][A-Za-z0-9+.\-]*://[^\s'\"<>`]+"
-    r"|//(?:\[[0-9A-Fa-f:.]+\]|localhost|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)"
+    r"|//(?:[^/@\s]*@)?(?:\[[0-9A-Fa-f:.]+\]|localhost|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)"
     r"(?:[:/][^\s'\"<>`]*)?",
     re.IGNORECASE,
 )
@@ -576,9 +580,12 @@ A server from the project's `.mcp.json` connects only after the owner approved i
                         raise ToolError(f"{server}.{tool_name} refused URL {url!r}: {reason}")
             try:
                 text = await self.provider.call_tool(pair[0], pair[1], call_arguments)
-            except (ToolError, MCPCallError):
+            except (ToolError, MCPCallError, MCPOAuthLoginRequired, MCPTrustError):
                 # The server's own failure text is the answer the script asked
-                # for and may catch; pass it through unchanged.
+                # for and may catch; pass it through unchanged. The OAuth and
+                # trust refusals belong here too: their text is a static,
+                # chat-safe owner remedy (/mcp auth, /mcp approve) and would
+                # otherwise read as "the tool call failed".
                 raise
             except Exception as exc:  # noqa: BLE001 - reported to the script as text
                 # The script can print this, so an unexpected host-side
@@ -633,7 +640,10 @@ A server from the project's `.mcp.json` connects only after the owner approved i
         meta: list[dict[str, Any]] = []
         for spec, tool in pairs:
             base = _identifier(f"{spec.name}_{tool.name}")
-            if base in {"call", "ToolError"}:  # attributes on the sandbox object
+            # `call` and `ToolError` are attributes on the sandbox object, and
+            # a helper that sanitises to a bare keyword (`lambda`, `import`)
+            # would make every call of it a SyntaxError — all get the rename.
+            if base in {"call", "ToolError", *keyword.kwlist}:
                 base += "_tool"
             helper = base
             suffix = 2

@@ -385,6 +385,25 @@ def test_validate_accepts_a_documented_context_target(config) -> None:
     assert not [p for p in validate(config) if "context_target" in p]
 
 
+def test_validate_names_the_tool_budgets_zero_semantics(config) -> None:
+    """A negative tool budget is the same mistake as any other negative limit,
+    but 0 means something different for it: one tool-less wrap-up call per
+    message. The message has to say so — copying the loop's "(0 means: no
+    limit)" invites the owner to set 0 expecting a free-for-all."""
+    config.llm.max_tool_iterations = -1
+    assert (
+        "llm.max_tool_iterations cannot be negative (0 means: one tool-less wrap-up call)"
+        in validate(config)
+    )
+
+    config.llm.max_tool_iterations = 0
+    assert not [p for p in validate(config) if "max_tool_iterations" in p]
+
+    # The other limits in the loop keep the generic message.
+    config.llm.max_tokens = -1
+    assert "llm.max_tokens cannot be negative (0 means: no limit)" in validate(config)
+
+
 # --------------------------------------------------------------------------- #
 # coercion internals
 # --------------------------------------------------------------------------- #

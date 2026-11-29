@@ -335,9 +335,7 @@ async def test_multi_upload_names_a_directory_as_a_directory(files: FilesTool, c
 
 async def test_multi_upload_rejects_a_non_string_item(files: FilesTool) -> None:
     with pytest.raises(ToolError, match="paths must contain only strings"):
-        await files.invoke(
-            {"action": "upload", "paths": ["workspace/a.md", {"x": 1}]}, ctx()
-        )
+        await files.invoke({"action": "upload", "paths": ["workspace/a.md", {"x": 1}]}, ctx())
 
 
 async def test_multi_upload_keeps_the_good_files_and_names_the_bad_ones(
@@ -358,9 +356,7 @@ async def test_multi_upload_keeps_the_good_files_and_names_the_bad_ones(
 async def test_multi_upload_refuses_a_refused_path_in_the_batch(files: FilesTool) -> None:
     """A guard refusal is not a per-file note: the whole batch stops."""
     with pytest.raises(ToolError, match="holds credentials"):
-        await files.invoke(
-            {"action": "upload", "paths": ["workspace/ok.md", ".env"]}, ctx()
-        )
+        await files.invoke({"action": "upload", "paths": ["workspace/ok.md", ".env"]}, ctx())
 
 
 async def test_multi_upload_caps_the_batch(files: FilesTool) -> None:

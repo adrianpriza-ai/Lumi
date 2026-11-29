@@ -337,6 +337,12 @@ CUT_OFF_TEXT = (
     "wrap up. Try asking for one thing at a time."
 )
 
+#: Told to the chat when an upstream security rejection forces the neutral
+#: persona: the conversation, the transcript and the step feed all record it,
+#: so the owner is never left wondering why the personality and memory went
+#: quiet. Recovery is owner-gated: /reload puts the real persona back.
+SAFE_MODE_NOTE = "[provider rejected the persona; continuing with a neutral one until /reload]"
+
 
 @dataclass(slots=True)
 class PendingAction:
@@ -471,6 +477,12 @@ class Conversation:
     #: True when an upstream security rejection forces the chat into a safe,
     #: neutral persona so subsequent turns don't repeatedly fail on custom prompts.
     safe_mode: bool = False
+    #: The sanitization mode that last got a security-rejected request through
+    #: (reported on the reply, see :class:`~lumi.llm.openai_compat.SanitizedReply`).
+    #: Sent back to the client so later calls start there instead of walking the
+    #: whole fallback ladder every round trip; cleared when the unmodified
+    #: prompt is accepted again, and by :meth:`reload` with the persona.
+    security_sanitization_mode: str | None = None
 
 
 class Agent:
@@ -566,9 +578,7 @@ class Agent:
         limit = self.memory_limit(chat_id)
         memory_block = "" if safe_mode else self.memory_for(chat_id).for_prompt(limit)
         personality_text = (
-            "## Who I am\n\nI'm Lumi, a helpful assistant."
-            if safe_mode
-            else self.personality.text
+            "## Who I am\n\nI'm Lumi, a helpful assistant." if safe_mode else self.personality.text
         )
         parts = [
             personality_text,
@@ -1137,6 +1147,16 @@ class Agent:
                 self.history.append(conv.chat_id, "user", note, session=conv.session)
                 await self._step(hooks, "wrap_up")
 
+            # The stored sanitization mode is an OpenAICompatClient extension,
+            # so it rides the call only when one is stored: other LLMClient
+            # implementations — and the scripted clients in the tests — keep
+            # the plain signature, and an unset mode means there is nothing to
+            # remember anyway.
+            sticky = (
+                {"security_mode": conv.security_sanitization_mode}
+                if conv.security_sanitization_mode
+                else {}
+            )
             try:
                 await self._step(hooks, "thinking")
                 asked = time.monotonic()
@@ -1144,7 +1164,10 @@ class Agent:
                 # that is about to come back, not the whole turn.
                 on_delta, streamed = _delta_sink(hooks)
                 reply = await client.complete(
-                    conv.messages, tools=None if wrapping_up else (specs or None), on_delta=on_delta
+                    conv.messages,
+                    tools=None if wrapping_up else (specs or None),
+                    on_delta=on_delta,
+                    **sticky,
                 )
             except LLMError as exc:
                 if (
@@ -1155,6 +1178,10 @@ class Agent:
                     and conv.messages[0].get("role") == "system"
                 ):
                     conv.safe_mode = True
+                    # The stored mode just had its turn at the front of the
+                    # ladder and did not hold; safe mode is the fallback, so
+                    # the record must not send it out first again.
+                    conv.security_sanitization_mode = None
                     conv.messages[0]["content"] = self.system_prompt(
                         conv.chat_id, source=conv.source, safe_mode=True
                     )
@@ -1162,6 +1189,13 @@ class Agent:
                         "chat %s received security rejection; retrying iteration with safe system prompt",
                         conv.chat_id,
                     )
+                    # Same mechanism as the budget meter: the note lands in the
+                    # conversation (the model sees why its persona changed),
+                    # the transcript keeps it, and the step feed shows the
+                    # owner — whether this turn ends in an answer or an error.
+                    conv.messages.append({"role": "user", "content": SAFE_MODE_NOTE})
+                    self.history.append(conv.chat_id, "user", SAFE_MODE_NOTE, session=conv.session)
+                    await self._step(hooks, "safe_mode")
                     try:
                         reply = await client.complete(
                             conv.messages,
@@ -1180,6 +1214,14 @@ class Agent:
                         conv.chat_id, "assistant", f"[error] {exc}", session=conv.session
                     )
                     return result
+            # Keep the sanitization record current: store the mode that just
+            # got this conversation through, and drop a stale one when the
+            # plain prompt was accepted again. A reply without the attribute
+            # (any other LLMClient) stores nothing — it only ever clears when
+            # this loop actually sent a stored mode.
+            won = getattr(reply, "security_sanitization_mode", None)
+            if sticky or won is not None:
+                conv.security_sanitization_mode = won
             result.thinking_seconds += time.monotonic() - asked
             # The provider's own prompt count is the only exact figure available,
             # so it is fed straight back into the estimator for the next call.
@@ -1621,6 +1663,9 @@ class Agent:
         notes.append(f"model catalog reloaded ({len(catalog.list_models(kind=None))} model(s))")
         for chat_id, conv in self._conversations.items():
             conv.safe_mode = False
+            # The stored sanitization mode belonged to the old persona; a
+            # reloaded one starts clean or the stale mode shadows it.
+            conv.security_sanitization_mode = None
             self._refresh_system_prompt(conv)
             self.history.append(chat_id, "system", "reloaded personality and memory")
         return notes

@@ -188,9 +188,7 @@ def mcp_error(cls: type, error) -> BaseException:
 #: run them. One definition, so every file that needs the sandbox says the
 #: same thing — a test that *failed* here used to read as a broken sandbox on
 #: CI, when the runner simply lacked bubblewrap or a mountable Python prefix.
-SANDBOX_SKIP_REASON = (
-    "Code Mode integration tests require Linux, bubblewrap (bwrap), and a mountable Python runtime prefix"
-)
+SANDBOX_SKIP_REASON = "Code Mode integration tests require Linux, bubblewrap (bwrap), and a mountable Python runtime prefix"
 
 
 def sandbox_unavailable() -> bool:

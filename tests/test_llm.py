@@ -735,7 +735,10 @@ async def test_a_security_rejection_retries_original_prompt_first(config) -> Non
         error=[code_18_err],
     )
     messages = [
-        {"role": "system", "content": "You are Astolfo, a cheerful anime companion.\n\n## How you work\n- Say what you ran"},
+        {
+            "role": "system",
+            "content": "You are Astolfo, a cheerful anime companion.\n\n## How you work\n- Say what you ran",
+        },
         {"role": "user", "content": "hi"},
     ]
     result = await client_with(config, completions).complete(messages)
@@ -757,7 +760,10 @@ async def test_a_security_rejection_falls_back_to_sanitized_prompt(config) -> No
         error=[code_18_err, code_18_err, code_18_err, code_18_err],
     )
     messages = [
-        {"role": "system", "content": "You are Astolfo, a cheerful anime companion.\n\n## How you work\n- Say what you ran"},
+        {
+            "role": "system",
+            "content": "You are Astolfo, a cheerful anime companion.\n\n## How you work\n- Say what you ran",
+        },
         {"role": "user", "content": "hi"},
     ]
     result = await client_with(config, completions).complete(messages)
@@ -801,6 +807,47 @@ async def test_a_security_rejection_does_not_fallback_when_disabled(config) -> N
     assert len(completions.requests) == 1
 
 
+async def test_a_flagged_for_security_reasons_message_still_triggers_the_ladder(config) -> None:
+    """Recall guard for the rejection net: providers also flag with the bare
+    "security reasons" phrase ("flagged for security reasons"), and those
+    rejections must still walk the ladder instead of surfacing raw."""
+    flagged = status_error(400, "Your request was flagged for security reasons")
+    completions = StubCompletions(reply("recovered"), error=[flagged])
+    messages = [
+        {
+            "role": "system",
+            "content": "You are Astolfo, a cheerful anime companion.\n\n## How you work\n- Say what you ran",
+        },
+        {"role": "user", "content": "hi"},
+    ]
+
+    result = await client_with(config, completions).complete(messages)
+
+    assert result.text == "recovered"
+    assert len(completions.requests) == 2  # the ladder ran: original, then its resample
+
+
+async def test_an_account_error_worded_with_security_reasons_skips_the_ladder(config) -> None:
+    """The false positive that motivated the trim, excluded by wording rather
+    than by losing the phrase: an account or credential failure carrying
+    "security reasons" is not moderation, and no request is spent on the
+    sanitization ladder for it."""
+    disabled = status_error(400, "your api key was disabled for security reasons")
+    completions = StubCompletions(error=disabled)
+    messages = [
+        {
+            "role": "system",
+            "content": "You are Astolfo, a cheerful anime companion.\n\n## How you work\n- Say what you ran",
+        },
+        {"role": "user", "content": "hi"},
+    ]
+
+    with pytest.raises(LLMError):
+        await client_with(config, completions).complete(messages)
+
+    assert len(completions.requests) == 1  # no ladder, no safe-mode-feeding error path
+
+
 def test_de_trigger_text_softens_flagged_character_names() -> None:
     from lumi.llm.openai_compat import _de_trigger_text
 
@@ -809,6 +856,230 @@ def test_de_trigger_text_softens_flagged_character_names() -> None:
     assert "Astolfo" not in detriggered
     assert "astolfo" not in detriggered
     assert "cheerful knight companion" in detriggered
+
+
+# --------------------------------------------------------------------------- #
+# the sticky sanitization ladder
+# --------------------------------------------------------------------------- #
+
+
+def persona_messages() -> list[dict]:
+    return [
+        {
+            "role": "system",
+            "content": "You are Astolfo, a cheerful anime companion.\n\n## How you work\n- Say what you ran",
+        },
+        {"role": "user", "content": "hi"},
+    ]
+
+
+async def test_the_first_rejection_reports_the_winning_mode(config) -> None:
+    """No stored mode yet: the ladder walks exactly as it always did — and the
+    reply records which sanitization got through, so the next call can start
+    there instead of walking it again."""
+    code_18_err = status_error(
+        400,
+        "Error code: 400 - {'error': {'message': 'Inappropriate input/output rejected for security reasons', 'type': 'invalid_request_error', 'code': '18'}}",
+    )
+    completions = StubCompletions(reply("hello from safe mode"), error=[code_18_err] * 4)
+    result = await client_with(config, completions).complete(persona_messages())
+
+    assert result.text == "hello from safe mode"
+    # Unchanged from before the ladder became sticky: 1 original + 2 blind
+    # retries + the detrigger variant + the neutral_system one that wins.
+    assert len(completions.requests) == 5
+    assert result.security_sanitization_mode == "neutral_system"
+
+
+async def test_a_stored_mode_is_tried_first_and_alone(config) -> None:
+    """The stored mode skips the blind retries and the other variants: one
+    request, carrying the sanitized payload — the original messages untouched."""
+    completions = StubCompletions(reply("hi"))
+    messages = persona_messages()
+
+    result = await client_with(config, completions).complete(
+        messages, security_mode="neutral_system"
+    )
+
+    assert len(completions.requests) == 1
+    sent = completions.requests[0]["messages"]
+    # Sanitization rewrote a copy: the caller's list still carries the persona.
+    assert sent is not messages
+    assert "Astolfo" in messages[0]["content"]
+    assert "Astolfo" not in sent[0]["content"]
+    assert "## How you work" in sent[0]["content"]
+    assert sent[1] is messages[1]
+    assert result.security_sanitization_mode == "neutral_system"
+
+
+async def test_a_failing_stored_mode_resamples_then_steps_to_stronger_modes(config) -> None:
+    """When the stored mode stops working, its payload first gets the bounded
+    transient-retry round, then the walk steps past it to the stronger modes —
+    and the reply names the new winner."""
+    code_18_err = status_error(
+        400,
+        "Error code: 400 - {'error': {'message': 'Inappropriate input/output rejected for security reasons', 'type': 'invalid_request_error', 'code': '18'}}",
+    )
+    completions = StubCompletions(reply("ok"), error=[code_18_err] * 3)
+    messages = persona_messages()
+
+    result = await client_with(config, completions).complete(
+        messages, security_mode="neutral_system"
+    )
+
+    # The stored payload gets one resample round (2 attempts), then the walk
+    # steps past it: detrigger is a no-op on the already-neutral messages and
+    # neutral_system is the mode that just failed, so minimal_system wins.
+    assert len(completions.requests) == 4
+    assert "Astolfo" not in completions.requests[0]["messages"][0]["content"]
+    for resample in completions.requests[1:3]:
+        assert resample["messages"] == completions.requests[0]["messages"]
+    assert completions.requests[3]["messages"][0]["content"] == "You are a helpful assistant."
+    assert result.security_sanitization_mode == "minimal_system"
+    # Sanitization rewrote a copy: the caller's list still carries the persona.
+    assert "Astolfo" in messages[0]["content"]
+
+
+async def test_a_transient_rejection_of_the_stored_mode_resamples_it(config) -> None:
+    """Moderation is probabilistic: a stored mode rejected once is resampled
+    as itself before anything stronger is tried, and success keeps it stored —
+    the persona is not degraded further than a transient rejection warrants."""
+    code_18_err = status_error(
+        400,
+        "Error code: 400 - {'error': {'message': 'Inappropriate input/output rejected for security reasons', 'type': 'invalid_request_error', 'code': '18'}}",
+    )
+    completions = StubCompletions(reply("hi"), error=[code_18_err])
+    messages = persona_messages()
+
+    result = await client_with(config, completions).complete(
+        messages, security_mode="neutral_system"
+    )
+
+    assert len(completions.requests) == 2  # the stored variant failed, its resample passed
+    for sent in completions.requests:
+        assert sent["messages"] is not messages  # sanitization rewrote a copy
+        assert "Astolfo" not in sent["messages"][0]["content"]
+        assert "## How you work" in sent["messages"][0]["content"]
+    # No stronger mode was tried: both requests carry the stored payload.
+    assert completions.requests[1]["messages"] == completions.requests[0]["messages"]
+    # The caller's list still carries the persona.
+    assert "Astolfo" in messages[0]["content"]
+    assert result.security_sanitization_mode == "neutral_system"
+
+
+async def test_a_stored_mode_that_changes_nothing_spends_no_request(config) -> None:
+    """A mode whose sanitization is a no-op under the current payload (nothing
+    left to detrigger) is skipped, and the ladder behaves as if none were
+    stored — no request is spent on a duplicate of the retries."""
+    code_18_err = status_error(
+        400,
+        "Error code: 400 - {'error': {'message': 'Inappropriate input/output rejected for security reasons', 'type': 'invalid_request_error', 'code': '18'}}",
+    )
+    completions = StubCompletions(reply("hi"), error=[code_18_err, code_18_err])
+    messages = [{"role": "system", "content": "plain persona"}, {"role": "user", "content": "hi"}]
+
+    result = await client_with(config, completions).complete(messages, security_mode="detrigger")
+
+    assert len(completions.requests) == 3  # the 2 blind retries, then success
+    assert result.security_sanitization_mode is None
+
+
+class StickyParamGate:
+    """An endpoint that only accepts a request once BOTH the neutral_system
+    sanitization is applied AND ``max_completion_tokens`` has been dropped —
+    the winning combination a stored mode has to ride across the parameter
+    variants. Anything else gets the parameter rejection (the parameter is
+    still present) or the security rejection (the payload is still flagged)."""
+
+    def __init__(self) -> None:
+        self.requests: list[dict] = []
+
+    async def create(self, **params):
+        self.requests.append(params)
+        messages = params["messages"]
+        sanitized = "## Who I am" in messages[0]["content"]
+        dropped = "max_completion_tokens" not in params
+        if sanitized and dropped:
+            return reply("ok")
+        if not dropped:
+            raise RuntimeError("Unsupported parameter: 'max_completion_tokens'")
+        raise status_error(
+            400,
+            "Error code: 400 - {'error': {'message': 'Inappropriate input/output rejected for security reasons', 'type': 'invalid_request_error', 'code': '18'}}",
+        )
+
+
+async def test_a_stored_mode_rides_every_parameter_variant(config) -> None:
+    """A mode that won behind a parameter step-down must come back attached to
+    the step-down variants too: on the next call variants[0] 400s on the
+    parameter, and the variant with the dropped parameter and the sticky
+    payload succeeds — two requests, no fallback ladder re-run."""
+    gate = StickyParamGate()
+    client = client_with(config, gate)
+    reasoning_config(config, max_tokens=4000)
+    messages = persona_messages()
+
+    first = await client.complete(messages)
+
+    assert first.security_sanitization_mode == "neutral_system"
+    # The ladder had to derive the combination: the full-params variant, the
+    # max_tokens step-down, two blind retries of it, then the detrigger and
+    # neutral_system attempts.
+    assert len(gate.requests) == 6
+
+    second = await client.complete(messages, security_mode="neutral_system")
+
+    assert len(gate.requests) == 8  # two more, no ladder re-run
+    refused, won = gate.requests[6], gate.requests[7]
+    # variants[0]: the sticky payload on the full parameters, refused on the
+    # parameter; then the step-down variant, sticky payload and all, accepted.
+    assert "max_completion_tokens" in refused
+    assert "## Who I am" in refused["messages"][0]["content"]
+    assert "max_tokens" in won and "max_completion_tokens" not in won
+    assert "## Who I am" in won["messages"][0]["content"]
+    assert second.security_sanitization_mode == "neutral_system"
+    # The caller's list is still untouched.
+    assert "Astolfo" in messages[0]["content"]
+
+
+async def test_a_security_rejection_on_a_param_variant_resamples_the_sticky_payload(
+    config,
+) -> None:
+    """The sticky payload rides the param step-downs: when the security
+    rejection lands on one of them, the fallback resamples that same payload
+    (bounded) before stepping to stronger modes — which inherit the step-down."""
+    code_18_err = status_error(
+        400,
+        "Error code: 400 - {'error': {'message': 'Inappropriate input/output rejected for security reasons', 'type': 'invalid_request_error', 'code': '18'}}",
+    )
+    param_err = RuntimeError("Unsupported parameter: 'max_completion_tokens'")
+    completions = StubCompletions(
+        reply("ok"), error=[param_err, code_18_err, code_18_err, code_18_err]
+    )
+    reasoning_config(config, max_tokens=4000)
+    messages = persona_messages()
+
+    result = await client_with(config, completions).complete(
+        messages, security_mode="neutral_system"
+    )
+
+    # variants[0] (sticky, full params) 400s on the parameter; variants[1]
+    # (sticky, max_tokens) is security-rejected; the fallback resamples that
+    # sticky payload twice, then minimal_system — on the step-down params — wins.
+    assert len(completions.requests) == 5
+    for resample in completions.requests[2:4]:
+        assert resample["messages"] == completions.requests[1]["messages"]
+        assert "## Who I am" in resample["messages"][0]["content"]
+        assert resample["max_tokens"] == 4000
+        assert "max_completion_tokens" not in resample
+    # Detrigger is a no-op on the already-neutral payload and is never spent.
+    for sent in completions.requests:
+        assert "cheerful knight companion" not in sent["messages"][0]["content"]
+    won = completions.requests[4]
+    assert won["messages"][0]["content"] == "You are a helpful assistant."
+    assert won["max_tokens"] == 4000
+    assert "max_completion_tokens" not in won
+    assert result.security_sanitization_mode == "minimal_system"
 
 
 async def test_the_ladder_does_not_apply_without_reasoning_mode(config) -> None:

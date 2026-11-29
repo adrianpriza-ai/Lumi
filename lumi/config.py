@@ -1735,9 +1735,11 @@ def validate(config: Config) -> list[str]:
         problems.append("llm.inference_retries cannot be negative")
     if config.llm.inference_retry_delay < 0:
         problems.append("llm.inference_retry_delay cannot be negative")
-    # 0 is the "no limit" state for every one of these, so only a negative
-    # number is a mistake — a limit is something you opt into here, not
-    # something the defaults impose on you.
+    # 0 is the "no limit" state for these, so only a negative number is a
+    # mistake — a limit is something you opt into here, not something the
+    # defaults impose on you. The tool budget is the exception: since the
+    # wrap-up call, 0 lands the turn at exactly one tool-less call, so its
+    # message says what 0 means instead of copying the loop's.
     for label, value in (
         ("llm.max_tokens", config.llm.max_tokens),
         ("llm.reasoning_tokens", config.llm.reasoning_tokens),
@@ -1754,7 +1756,12 @@ def validate(config: Config) -> list[str]:
         ("tools.ocr.max_pages", config.tools.ocr.max_pages),
     ):
         if value < 0:
-            problems.append(f"{label} cannot be negative (0 means: no limit)")
+            zero_means = (
+                "(0 means: one tool-less wrap-up call)"
+                if label == "llm.max_tool_iterations"
+                else "(0 means: no limit)"
+            )
+            problems.append(f"{label} cannot be negative {zero_means}")
     if config.tools.ocr.render_scale <= 0:
         problems.append("tools.ocr.render_scale must be a positive number (1.0 = 72 DPI)")
     if config.tools.ocr.timeout_seconds <= 0:

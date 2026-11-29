@@ -504,9 +504,7 @@ async def test_budget_exhaustion_fails_later_calls_without_a_round_trip() -> Non
 
 async def test_oversized_stdout_frame_is_rejected(monkeypatch) -> None:
     monkeypatch.setattr(sandbox, "MAX_FRAME_CHARS", 200)
-    run = await run_code(
-        code="print('x' * 500)", tools=[], on_call=never, timeout=10, max_calls=1
-    )
+    run = await run_code(code="print('x' * 500)", tools=[], on_call=never, timeout=10, max_calls=1)
 
     assert not run.ok
     assert "too large" in run.error
@@ -538,11 +536,60 @@ async def test_a_frame_exactly_at_the_size_cap_is_accepted(monkeypatch) -> None:
     assert "too large" in over_cap.error
 
 
+async def test_an_oversized_tool_call_argument_fails_the_call_not_the_run(monkeypatch) -> None:
+    """An argument too large for one frame costs the script that call, not the
+    whole run: the child raises a catchable ToolError instead of sending a
+    frame the parent can only answer by failing the run — which used to lose
+    every frame the script had already earned."""
+    monkeypatch.setattr(sandbox, "MAX_FRAME_CHARS", 200)
+    tools = [{"helper": "echo", "server": "demo", "tool": "echo", "description": ""}]
+    code = (
+        "try:\n"
+        "    codemode.echo(text='x' * 500)\n"
+        "    print('no error')\n"
+        "except codemode.ToolError as exc:\n"
+        "    print('caught', exc)\n"
+    )
+
+    run = await run_code(code=code, tools=tools, on_call=never, timeout=10, max_calls=1)
+
+    assert run.ok, run.error
+    assert "caught" in run.output
+    assert "too large" in run.output
+    assert run.calls == 0  # no oversized frame ever reached the parent
+
+
+async def test_an_oversized_tool_result_reaches_the_script_as_a_too_large_error(
+    monkeypatch,
+) -> None:
+    """The reply side measures in bytes too: a result whose UTF-8 encoding
+    exceeds the frame cap arrives as the same too-large ToolError an over-cap
+    reply always got, instead of slipping through a char-based check with a
+    frame the child cannot safely hold."""
+    monkeypatch.setattr(sandbox, "MAX_FRAME_CHARS", 200)
+
+    async def huge(_server, _tool, _arguments):
+        return "文" * 150  # 150 chars, 450 UTF-8 bytes — under the old char cap
+
+    tools = [{"helper": "echo", "server": "demo", "tool": "echo", "description": ""}]
+    code = (
+        "try:\n"
+        "    codemode.echo()\n"
+        "    print('no error')\n"
+        "except codemode.ToolError as exc:\n"
+        "    print('caught', exc)\n"
+    )
+
+    run = await run_code(code=code, tools=tools, on_call=huge, timeout=10, max_calls=1)
+
+    assert run.ok, run.error
+    assert "caught" in run.output
+    assert "too large" in run.output
+
+
 async def test_output_truncation_marker(monkeypatch) -> None:
     monkeypatch.setattr(sandbox, "CHILD_OUTPUT_LIMIT", 100)
-    run = await run_code(
-        code="print('x' * 200)", tools=[], on_call=never, timeout=10, max_calls=1
-    )
+    run = await run_code(code="print('x' * 200)", tools=[], on_call=never, timeout=10, max_calls=1)
 
     assert run.ok, run.error
     assert run.output.endswith("...[output truncated]")
@@ -555,9 +602,7 @@ async def test_bootstrap_stderr_is_reported_on_failure(monkeypatch) -> None:
         "BOOTSTRAP",
         "import sys\nsys.stderr.write('bootstrap broke')\nsys.exit(3)\n",
     )
-    run = await run_code(
-        code="print(1)", tools=[], on_call=never, timeout=10, max_calls=1
-    )
+    run = await run_code(code="print(1)", tools=[], on_call=never, timeout=10, max_calls=1)
 
     assert not run.ok
     assert "ended without a result" in run.error
