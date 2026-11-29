@@ -82,7 +82,8 @@ is the protocol and nothing else.
 - **Approvals** — a modal shows the exact command/preview and why it needs
   approval. `y` runs it, `n`/`esc` declines. Several pending actions queue and
   are answered one at a time by id.
-- **Cancel** — `esc` (or `ctrl+c`) aborts the running turn. The backend kills
+- **Cancel** — `esc esc` aborts the running turn (the first press arms it and
+  the status row asks for the second); `ctrl+c` does it in one key. The backend kills
   the in-flight tool process group and seals any dangling tool calls, so the
   next turn replays cleanly instead of 400ing until `/reset`.
 - **Multi-line input** — `shift+enter` opens a new line (via the Kitty
@@ -97,7 +98,7 @@ is the protocol and nothing else.
   dimmed alongside it while collapsed. `ctrl+t` (or `/trace`) opens every
   trace in place and closes it again; a lone tool call keeps its own exec
   line, since there is nothing to fold.
-- **Slash commands** — `/help`, `/search <query>`, `/reasoning on|off`,
+- **Slash commands** — `/help`, `/cancel`, `/search <query>`, `/reasoning on|off`,
   `/trace`, `/tools`, `/context`, `/memory`, `/reset`, `/quit`. `/model` is
   not a frontend switch: it points you at `config.toml`, because the backend
   would contradict a local override on the next command.
@@ -116,8 +117,9 @@ is a planned follow-up on the Python LLM client.
 | `pgup` / `pgdn` / wheel | scrollback |
 | `ctrl+t` | expand / collapse the thinking + tool traces |
 | `y` / `n` | answer the approval modal |
-| `esc` | decline approval / cancel turn / clear composer |
-| `ctrl+c` | cancel turn, then quit when idle and empty |
+| `esc` | decline approval / arm the cancel / clear composer |
+| `esc esc` | cancel the running turn (the status row asks for the second press) |
+| `ctrl+c` | cancel turn at once, then quit when idle and empty |
 
 ## Layout
 

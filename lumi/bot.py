@@ -72,6 +72,9 @@ log = get_logger(__name__)
 #: Callback data prefix; keeps our buttons from colliding with anything else.
 CB_OK = "lumi:ok:"
 CB_NO = "lumi:no:"
+#: The cancel button on the live step note. Not an approval — it stops the turn
+#: the note is reporting — so it names no action id.
+CB_CANCEL = "lumi:cancel"
 #: The pseudo action id behind ``run all`` / ``cancel all``. Action ids are
 #: uuids, so this can never name a real pending action.
 CB_ALL = "all"
@@ -95,6 +98,10 @@ STEP_COLLAPSE_AFTER = 3
 #: label: nothing ran, and the prompt below is what happens next.
 PAUSED_LABEL = "⏸ Waiting for your approval"
 
+#: The last line of a feed whose turn the owner stopped from its cancel button.
+#: Like the pause marker it is not a tool, so it does not count as a step.
+CANCELED_LABEL = "✖ Cancelled"
+
 # All bot-authored strings are Telegram HTML: <b>…</b> for headers, <code>…</code>
 # around commands and paths, <i>…</i> for asides. HTML only reserves < > & —
 # and every dynamic value goes through escape_html/sanitize_html — so a path
@@ -110,8 +117,8 @@ in workspace/uploads/ and i work with it from there. ask me to make a file and
 i'll send it back as one.
 
 while i'm working you'll see a small live note above my answer — thinking, then
-each thing i run. the thinking itself stays in my head; the note only shows the
-steps.
+each thing i run, and a <b>✖ cancel</b> button to stop the request. the thinking
+itself stays in my head; the note only shows the steps.
 
 <b>slash commands</b>
 <code>/memory</code> — show what i remember in this chat
@@ -133,6 +140,7 @@ they live in <code>/own_help</code> with the rest of the owner commands.
 OWNER_HELP_TEXT = """\
 <b>owner commands</b>
 <code>/approve</code> / <code>/deny</code> — answer a waiting action from the keyboard, for a client where the buttons do not reach (<code>/yes</code>, <code>/y</code>, <code>/no</code>, <code>/n</code> work too)
+<code>/cancel</code> — stop the request that is running, the same as the ✖ cancel button on its steps note
 <code>/config</code> — the resolved configuration this process runs on
 <code>/env</code> — which credentials are set, values masked
 <code>/forget [n]</code> — drop the newest n saved facts (erasing memory is a human decision, and yours)
@@ -152,6 +160,7 @@ NOT_AUTHORISED = "this bot is private. your id is not whitelisted."
 NOT_OWNER = "only the owner can manage the whitelist."
 NOT_OWNER_SENSITIVE = "only the owner can see that."
 NOT_OWNER_APPROVAL = "only the owner can approve or deny a pending action."
+NOT_OWNER_CANCEL = "only the owner can cancel a running request."
 #: /forget, /reset and /reload. These change what the bot remembers — a chat's
 #: saved facts, its transcript, its loaded state — and the policy is that only
 #: the owner does that, matching docs/policy/policy.md ("only the account ID
@@ -1467,6 +1476,12 @@ class StepFeed:
     each step falls back to a fresh message carrying the list so far — noisy
     but never wrong, and never an exception into the turn.
 
+    While the turn runs the note carries one button — ``✖ cancel`` — because
+    the note is exactly where someone watching a slow turn looks. The button is
+    dropped the moment the turn stops, by any route: a finished turn
+    (:meth:`finish`), a pause for approval (:meth:`paused`), or the owner's
+    tap itself (:meth:`cancelled`).
+
     When a tool needs approval the turn pauses. The feed is stored per-chat so
     ``_resolve`` can retrieve it, annotate the pending step line with
     ``(approved)`` or ``(canceled)``, and continue adding steps to the same
@@ -1478,9 +1493,13 @@ class StepFeed:
         self._chat_id = chat_id
         self._steps: list[str] = []
         self._message: Any = None
+        #: Whether the turn is still running — and so whether the note offers
+        #: to cancel it. A paused or finished turn must not.
+        self._running = False
 
     async def step(self, kind: str, detail: str = "") -> None:
         """Append one step (deduplicated against the previous line) and render."""
+        self._running = True
         label = step_label(kind, detail)
         if kind == "thinking" and not self._steps:
             # The header. Not worth a message of its own: a turn that never
@@ -1519,14 +1538,50 @@ class StepFeed:
     async def paused(self) -> None:
         """Close the note: the turn stopped on a safety prompt, not mid-step.
 
-        Without this the list just stops at the tool that needed approval and
-        reads as though it were cut off — the prompt below explains it, but the
-        note has to agree. A turn with no steps posts nothing, as always.
+        Without the marker the list just stops at the tool that needed approval
+        and reads as though it were cut off — the prompt below explains it, but
+        the note has to agree. A turn with no steps posts nothing, as always.
         """
-        if not self._steps or self._steps[-1] == PAUSED_LABEL:
+        await self._close(PAUSED_LABEL)
+
+    async def cancelled(self) -> None:
+        """Close the note when the owner stopped the turn from its own button.
+
+        Same reasoning as :meth:`paused`: without the marker the cancelled
+        request reads as one still working.
+        """
+        await self._close(CANCELED_LABEL)
+
+    async def finish(self) -> None:
+        """The turn is over: the note stops offering to stop it."""
+        await self._close()
+
+    async def _close(self, label: str | None = None) -> None:
+        """End the note — at *label*, if it earns one — and drop the button."""
+        was_running = self._running
+        self._running = False
+        if label is not None and self._steps and self._steps[-1] != label:
+            self._steps.append(label)
+            await self._render()
+        # Only a note that offered the button needs an edit to take it away;
+        # a note that never ran (or was already closed) costs no round trip.
+        if was_running:
+            await self._clear_cancel()
+
+    async def _clear_cancel(self) -> None:
+        """Best effort: drop the cancel button from the note.
+
+        Editing the text alone leaves the keyboard in place, so Telegram's
+        "edit only the markup, send none" call is what actually removes it. A
+        bot without the method (the tests' recorder) simply keeps the button.
+        """
+        edit = getattr(self._bot, "edit_message_reply_markup", None)
+        if self._message is None or edit is None:
             return
-        self._steps.append(PAUSED_LABEL)
-        await self._render()
+        try:
+            await edit(chat_id=self._chat_id, message_id=self._message.message_id)
+        except (BadRequest, TelegramError) as exc:
+            log.debug("could not clear the cancel button: %s", exc)
 
     def summary(self) -> str:
         """How much happened, and nothing else: `▸ 7 steps`.
@@ -1535,7 +1590,7 @@ class StepFeed:
         repeating them in the header is the same noise in a shorter box. The
         pause marker is not a step, so it does not inflate the count.
         """
-        steps = sum(1 for line in self._steps if line != PAUSED_LABEL)
+        steps = sum(1 for line in self._steps if line not in (PAUSED_LABEL, CANCELED_LABEL))
         return f"▸ {steps} steps"
 
     def _body(self) -> str:
@@ -1552,6 +1607,20 @@ class StepFeed:
         lines = truncate("\n".join(self._steps), TELEGRAM_LIMIT - 400, marker="\n…")
         return f"{self.summary()}\n<blockquote expandable>{lines}</blockquote>"
 
+    def _cancel_markup(self) -> dict[str, Any]:
+        """The ✖ cancel button on a running note, and nothing once it stops.
+
+        Chat-scoped rather than action-scoped — there is at most one turn
+        running per chat — so the tap names no action id.
+        """
+        if not self._running:
+            return {}
+        return {
+            "reply_markup": InlineKeyboardMarkup(
+                [[InlineKeyboardButton("✖ cancel", callback_data=CB_CANCEL)]]
+            )
+        }
+
     async def _render(self) -> None:
         text = sanitize_html(self._body())
         if self._message is not None:
@@ -1561,6 +1630,7 @@ class StepFeed:
                     message_id=self._message.message_id,
                     text=text,
                     parse_mode=ParseMode.HTML,
+                    **self._cancel_markup(),
                 )
                 return
             except (BadRequest, TelegramError) as exc:
@@ -1573,21 +1643,29 @@ class StepFeed:
         """Best effort: a progress message must never fail the turn it reports."""
         try:
             return await self._bot.send_message(
-                chat_id=self._chat_id, text=text, parse_mode=ParseMode.HTML
+                chat_id=self._chat_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                **self._cancel_markup(),
             )
         except (Forbidden, TelegramError) as exc:
             log.debug("could not send a step message: %s", exc)
             return None
 
 
-async def _note_paused(feed: StepFeed | None, result: TurnResult) -> None:
-    """Mark the step note when *result* stopped on an approval prompt.
+async def _settle_feed(feed: StepFeed | None, result: TurnResult) -> None:
+    """Close the step note the way *result* ended the turn.
 
-    Called after every turn, so a turn that finished on its own leaves the note
-    exactly as it was.
+    A turn that stopped on an approval prompt says so — the prompt below is
+    what happens next. Any other ending just drops the cancel button, so a
+    note from a finished turn cannot offer to stop something that is over.
     """
-    if feed is not None and result.pending:
+    if feed is None:
+        return
+    if result.pending:
         await feed.paused()
+    else:
+        await feed.finish()
 
 
 async def _toast(query: Any, text: str = "", **kwargs: Any) -> None:
@@ -1600,6 +1678,19 @@ async def _toast(query: Any, text: str = "", **kwargs: Any) -> None:
     """
     with contextlib.suppress(BadRequest, TelegramError):
         await query.answer(text, **kwargs)
+
+
+def _chat_lock(context: ContextTypes.DEFAULT_TYPE, chat_id: int | str) -> asyncio.Lock:
+    """The per-chat lock turns and approvals are serialised on.
+
+    Updates are processed concurrently so a cancel tap can reach the bot while
+    a turn awaits the model (see :func:`build_application`). That must not let
+    two turns — or a turn and an approval — touch one conversation at once, so
+    everything that runs the agent for a chat takes this lock first. The cancel
+    tap deliberately does not: it has to act while the turn holds the lock.
+    """
+    locks: dict[int | str, asyncio.Lock] = context.application.bot_data.setdefault("chat_locks", {})
+    return locks.setdefault(chat_id, asyncio.Lock())
 
 
 async def _refresh_approvals(
@@ -2700,7 +2791,8 @@ def build_handlers(config: Config) -> list[Any]:
         if user is None or not _is_owner(user, config):
             await reply(update, NOT_OWNER_APPROVAL)
             return
-        await _resolve(update, context, approved=True)
+        async with _chat_lock(context, chat_of(update)):
+            await _resolve(update, context, approved=True)
 
     async def deny(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await authorised(update):
@@ -2709,7 +2801,18 @@ def build_handlers(config: Config) -> list[Any]:
         if user is None or not _is_owner(user, config):
             await reply(update, NOT_OWNER_APPROVAL)
             return
-        await _resolve(update, context, approved=False)
+        async with _chat_lock(context, chat_of(update)):
+            await _resolve(update, context, approved=False)
+
+    async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """The ✖ cancel button as text, for a client where it does not reach."""
+        if not await authorised(update):
+            return
+        user = update.effective_user
+        if user is None or not _is_owner(user, config):
+            await reply(update, NOT_OWNER_CANCEL)
+            return
+        await _cancel_turn(update, context)
 
     # -- whitelist management (owner only) --------------------------------- #
 
@@ -2828,6 +2931,32 @@ def build_handlers(config: Config) -> list[Any]:
                 update, f"<code>{escape_html(remove_id)}</code> is not in the group whitelist."
             )
 
+    async def _cancel_turn(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Stop the turn this chat is running — the note's ✖ cancel, tapped or typed.
+
+        The tap arrives while the turn's own handler is still awaiting the
+        model, so the work is a task in ``bot_data`` and cancelling that task is
+        all this does. Taking the task out of the registry first is also how the
+        turn tells an owner's cancel from the process shutting down; the
+        teardown — sealing dangling tool calls, closing the note, telling the
+        chat — happens in ``_run_turn``, where the turn's state lives.
+        """
+        chat_id = chat_of(update)
+        query = update.callback_query
+        turn = context.bot_data.get("running_turns", {}).pop(chat_id, None)
+        if turn is None or turn.done():
+            # A button tap answers on the button; /cancel answers in the chat.
+            if query is None:
+                await reply(update, "nothing is running here.")
+            else:
+                await _toast(query, "nothing is running here", show_alert=True)
+            return
+        turn.cancel()
+        if query is not None:
+            await _toast(query, "cancelling…")
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await turn
+
     async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
         if query is None:
@@ -2840,17 +2969,26 @@ def build_handlers(config: Config) -> list[Any]:
         # and every member of a whitelisted group included). Approval is a
         # separate, owner-reserved decision, so it re-checks ``_is_owner`` —
         # otherwise the confirm tap gives no separation of duty at all.
+        data = query.data or ""
+        if data == CB_CANCEL:
+            # Stopping a turn is an owner decision too, but it is not an
+            # approval; say which one was refused.
+            if not _is_owner(user, config):
+                await _toast(query, NOT_OWNER_CANCEL, show_alert=True)
+                return
+            await _cancel_turn(update, context)
+            return
         if not _is_owner(user, config):
             await _toast(query, NOT_OWNER_APPROVAL, show_alert=True)
             return
-        data = query.data or ""
         approved = data.startswith(CB_OK)
         action_id = data[len(CB_OK) :] if approved else data[len(CB_NO) :]
         if not action_id:
             await _toast(query, "malformed button", show_alert=True)
             return
         await _toast(query, "ok")
-        await _resolve(update, context, approved=approved, action_id=action_id)
+        async with _chat_lock(context, chat_of(update)):
+            await _resolve(update, context, approved=approved, action_id=action_id)
 
     # -- the main text path ------------------------------------------------ #
 
@@ -3037,6 +3175,57 @@ def build_handlers(config: Config) -> list[Any]:
 
     # -- shared runners ---------------------------------------------------- #
 
+    async def _run_turn(
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+        chat_id: int | str,
+        work: Any,
+        feed: StepFeed | None,
+    ) -> tuple[bool, Any]:
+        """Run one agent coroutine with the note's cancel button able to stop it.
+
+        Returns ``(cancelled, result)``. A cancelled turn is already torn down
+        here — dangling tool calls sealed, note closed, chat told — so the
+        caller must deliver nothing. Any other exception is the caller's.
+        """
+        agent = agent_of(context)
+        turn = asyncio.create_task(work)
+        running: dict[Any, asyncio.Task[Any]] = context.bot_data.setdefault("running_turns", {})
+        running[chat_id] = turn
+
+        async def stop() -> None:
+            """Cancel the work and wait until it has actually stopped.
+
+            Cancelling this wrapper only abandons the ``await`` below; the
+            model call would keep running — and keep running tools — behind a
+            chat that has been told it was cancelled. Waiting for it also keeps
+            the seal below honest: sealing while the work is mid-tool would
+            erase the answer it is about to write.
+            """
+            turn.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await turn
+
+        try:
+            return False, await turn
+        except asyncio.CancelledError:
+            await stop()
+            # The cancel tap takes the turn out of the registry before it
+            # cancels; still being in it means the process is going down, so
+            # let the cancellation through instead of talking to a dying bot.
+            if running.get(chat_id) is turn:
+                raise
+            agent.seal_dangling_tool_calls(chat_id)
+            if feed is not None:
+                await feed.cancelled()
+            await reply(update, "✖ cancelled")
+            return True, None
+        finally:
+            # Only ever remove this turn's own entry: a cancel has usually
+            # taken it already, and a stale pop must not unsaddle a later turn.
+            if running.get(chat_id) is turn:
+                running.pop(chat_id, None)
+
     async def run_agent(
         update: Update,
         context: ContextTypes.DEFAULT_TYPE,
@@ -3056,20 +3245,30 @@ def build_handlers(config: Config) -> list[Any]:
         # in the quote is content the model can see, not "(a photo with no
         # text)".
         text = _quoted_prefix(update.effective_message, await _chain_media(update, context)) + text
-        async with _Typing(context.bot, chat_id):
+        async with _chat_lock(context, chat_id), _Typing(context.bot, chat_id):
             try:
-                result = await agent.handle(
+                cancelled, result = await _run_turn(
+                    update,
+                    context,
                     chat_id,
-                    text,
-                    image_b64=image_b64,
-                    image_mime=image_mime,
-                    hooks=hooks,
+                    agent.handle(
+                        chat_id,
+                        text,
+                        image_b64=image_b64,
+                        image_mime=image_mime,
+                        hooks=hooks,
+                    ),
+                    feed,
                 )
+                if cancelled:
+                    return
             except Exception as exc:  # noqa: BLE001 - a crash must not kill the bot
                 log.exception("agent turn failed")
                 await reply(update, f"i broke on that: {format_error(exc)}")
+                if feed is not None:
+                    await feed.finish()
                 return
-        await _note_paused(feed, result)
+        await _settle_feed(feed, result)
         # The origins below are keyed by pending action id and only popped in
         # _resolve and /reset — an approval the owner never answered expires on
         # the agent's side (its TTL, cancelled with no tap) and so left its
@@ -3156,17 +3355,25 @@ def build_handlers(config: Config) -> list[Any]:
 
         async with _Typing(context.bot, chat_id):
             try:
-                result = await agent.resolve_all(
+                cancelled, result = await _run_turn(
+                    update,
+                    context,
                     chat_id,
-                    action_ids,
-                    approved,
-                    hooks=hooks_for(
-                        update,
-                        context,
-                        feed=feed,
-                        reply_to_message_id=reply_to_message_id,
+                    agent.resolve_all(
+                        chat_id,
+                        action_ids,
+                        approved,
+                        hooks=hooks_for(
+                            update,
+                            context,
+                            feed=feed,
+                            reply_to_message_id=reply_to_message_id,
+                        ),
                     ),
+                    feed,
                 )
+                if cancelled:
+                    return
             except Exception as exc:  # noqa: BLE001 - a crash must not kill the bot
                 log.exception("resolving approval failed")
                 await reply(
@@ -3174,6 +3381,10 @@ def build_handlers(config: Config) -> list[Any]:
                     f"i broke on that: {format_error(exc)}",
                     reply_to_message_id=reply_to_message_id,
                 )
+                # The continuation is over however it ended; its note must not
+                # go on offering to stop a turn that is no longer running.
+                if feed is not None:
+                    await feed.finish()
                 return
 
         remaining_ids = {action.id for action in agent.conversation(chat_id).pending}
@@ -3186,7 +3397,7 @@ def build_handlers(config: Config) -> list[Any]:
         if not chat_origins:
             reply_origins.pop(chat_id, None)
 
-        await _note_paused(feed, result)
+        await _settle_feed(feed, result)
 
         # If the continuation itself paused again, stash the feed for the next
         # _resolve call.
@@ -3293,6 +3504,9 @@ def build_handlers(config: Config) -> list[Any]:
         # whitelisted-principal commands: the tap decides, not the room.
         CommandHandler(["approve", "yes", "y"], gated(approve), filters=allowed_filter),
         CommandHandler(["deny", "no", "n"], gated(deny), filters=allowed_filter),
+        # /cancel is the steps note's ✖ cancel button in words, the way
+        # /approve and /deny are the approval card's buttons in words.
+        CommandHandler("cancel", gated(cancel_command), filters=allowed_filter),
         # Whitelist management — owner only (checked inside each handler).
         CommandHandler("whitelist", gated(whitelist_command), filters=allowed_filter),
         CommandHandler("whitelist_add_user", gated(whitelist_add_user), filters=allowed_filter),
@@ -3394,7 +3608,14 @@ def build_application(
         # A test-injected Bot was already built with its own request objects;
         # the builder's request settings only apply to a bot built here.
         _apply_network_settings(builder, config)
-    application = builder.post_init(_post_init).post_shutdown(_post_shutdown).build()
+    # Updates are processed concurrently on purpose: a turn awaits the model for
+    # as long as it takes, and the cancel button on its step note has to reach
+    # the bot in the meantime. Turns stay one-per-chat (``_chat_lock``), so the
+    # only thing this buys is a message or a tap being processed while another
+    # update is still in flight.
+    application = (
+        builder.concurrent_updates(True).post_init(_post_init).post_shutdown(_post_shutdown).build()
+    )
 
     application.bot_data["config"] = config
     application.bot_data["memory"] = store

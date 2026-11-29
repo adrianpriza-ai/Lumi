@@ -341,6 +341,10 @@ pub fn translate(text: &str) -> Translation {
             AgentEvent::System(help_text()),
             AgentEvent::TurnDone,
         ]),
+        // The steps note's `✖ cancel` in words, the same spelling the bot's
+        // /cancel uses. Not a new turn: it ends the one that is running, or
+        // comes back as "nothing to cancel" from the backend.
+        "cancel" => Translation::Command(json!({"cmd": "cancel"})),
         "reset" | "clear" => Translation::Command(json!({"cmd": "reset"})),
         "tools" => Translation::Command(json!({"cmd": "tools"})),
         "context" => Translation::Command(json!({"cmd": "context"})),
@@ -578,6 +582,7 @@ mod tests {
         for (line, cmd) in [
             ("/reset", "reset"),
             ("/clear", "reset"),
+            ("/cancel", "cancel"),
             ("/tools", "tools"),
             ("/context", "context"),
             ("/memory", "memory"),

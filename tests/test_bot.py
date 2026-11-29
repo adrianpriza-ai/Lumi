@@ -8,6 +8,7 @@ the Confirm/Cancel keyboard for a risky command.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -24,6 +25,7 @@ from telegram.error import TelegramError
 from lumi import __version__
 from lumi.agent import APPROVAL_TTL_SECONDS, Agent
 from lumi.bot import (
+    CB_CANCEL,
     CB_NO,
     CB_OK,
     StepFeed,
@@ -65,6 +67,7 @@ class FakeBot(Bot):
         self._edits: list[dict[str, Any]] = []
         self._toasts: list[dict[str, Any]] = []
         self._actions: list[tuple[Any, ...]] = []
+        self._markup_edits: list[dict[str, Any]] = []
         super().__init__(token="123456:TESTTOKENFORLUMI")
 
     @property
@@ -83,6 +86,11 @@ class FakeBot(Bot):
     @property
     def actions(self) -> list[tuple[Any, ...]]:
         return self._actions
+
+    @property
+    def markup_edits(self) -> list[dict[str, Any]]:
+        """Every keyboard removal — how the step note drops its cancel button."""
+        return self._markup_edits
 
     async def initialize(self) -> Bot:
         # Skip the real get_me round trip that Bot.initialize() performs, but set
@@ -113,6 +121,13 @@ class FakeBot(Bot):
 
     async def answer_callback_query(self, *args: Any, **kwargs: Any) -> bool:
         self._toasts.append({"args": args, **kwargs})
+        return True
+
+    async def edit_message_reply_markup(
+        self, chat_id: Any = None, message_id: Any = None, **kwargs: Any
+    ) -> bool:
+        """Record the keyboard removal; there is no message to hand back."""
+        self._markup_edits.append({"chat_id": chat_id, "message_id": message_id, **kwargs})
         return True
 
     async def send_chat_action(self, chat_id: Any, action: Any, **kwargs: Any) -> bool:
@@ -312,6 +327,20 @@ def texts(bot: FakeBot) -> str:
     return "\n".join(message["text"] for message in bot.sent if "text" in message)
 
 
+def approvals(bot: FakeBot) -> list[dict[str, Any]]:
+    """The messages carrying an approval card's keyboard.
+
+    The live step note carries a button of its own now (its ✖ cancel), so "the
+    keyboard" in an approval test means the card with the lock header — the
+    step note is never what those tests are asking about.
+    """
+    return [
+        message
+        for message in bot.sent
+        if message.get("reply_markup") and "🔐" in message.get("text", "")
+    ]
+
+
 def prompts(agent: Agent) -> str:
     """Every message the agent handed the model, flattened for assertions."""
     return "\n".join(
@@ -504,7 +533,7 @@ async def test_risky_command_renders_a_keyboard(config) -> None:
     assert "needs your approval" in body
     assert "rm -rf workspace/tmp" in body
 
-    keyboards = [m.get("reply_markup") for m in bot.sent if m.get("reply_markup")]
+    keyboards = [m["reply_markup"] for m in approvals(bot)]
     assert keyboards, "an approval prompt must carry inline buttons"
     inline = keyboards[0].inline_keyboard
     assert len(inline[0]) == 2
@@ -518,7 +547,7 @@ async def test_approval_button_data_is_well_formed(config) -> None:
         [make_reply("", [("c1", "run_shell", {"command": "rm -rf workspace/tmp"})])],
         "clean up the workspace",
     )
-    keyboard = next(m["reply_markup"] for m in bot.sent if m.get("reply_markup"))
+    keyboard = approvals(bot)[0]["reply_markup"]
     approve, cancel = keyboard.inline_keyboard[0]
     assert approve.callback_data.startswith(CB_OK)
     assert cancel.callback_data.startswith(CB_NO)
@@ -546,7 +575,7 @@ async def test_several_approvals_share_one_card(config) -> None:
         "clean up and lock down",
     )
 
-    cards = [m for m in bot.sent if m.get("reply_markup")]
+    cards = approvals(bot)
     assert len(cards) == 1, "both actions belong on one card"
     body = cards[0]["text"]
     assert "2 actions need your approval" in body
@@ -584,7 +613,7 @@ async def test_run_all_approves_the_whole_card_in_one_turn(config) -> None:
     await application.initialize()
     try:
         await application.process_update(make_update(bot, "clean both up"))
-        card = next(m for m in bot.sent if m.get("reply_markup"))
+        card = approvals(bot)[0]
         run_all = card["reply_markup"].inline_keyboard[-1][0]
         assert run_all.text == "run all"
         await application.process_update(make_callback(bot, run_all.callback_data))
@@ -619,7 +648,7 @@ async def test_cancel_all_declines_the_whole_card_at_once(config) -> None:
     await application.initialize()
     try:
         await application.process_update(make_update(bot, "clean both up"))
-        card = next(m for m in bot.sent if m.get("reply_markup"))
+        card = approvals(bot)[0]
         cancel_all = card["reply_markup"].inline_keyboard[-1][1]
         assert cancel_all.text == "cancel all"
         await application.process_update(make_callback(bot, cancel_all.callback_data))
@@ -659,7 +688,7 @@ async def test_tapping_one_action_keeps_the_other_tappable(config) -> None:
     await application.initialize()
     try:
         await application.process_update(make_update(bot, "clean up and lock down"))
-        card = next(m for m in bot.sent if m.get("reply_markup"))
+        card = approvals(bot)[0]
         run_first = card["reply_markup"].inline_keyboard[0][0]
         await application.process_update(make_callback(bot, run_first.callback_data))
     finally:
@@ -682,7 +711,7 @@ async def test_a_very_long_preview_still_fits_one_card(config) -> None:
     ]
     bot, _ = await send(config, [make_reply("", calls)], "clean everything")
 
-    cards = [m for m in bot.sent if m.get("reply_markup")]
+    cards = approvals(bot)
     assert len(cards) == 1
     assert len(cards[0]["text"]) <= 4096
     rows = cards[0]["reply_markup"].inline_keyboard
@@ -711,7 +740,7 @@ async def test_tapping_run_it_actually_runs_the_command(config) -> None:
     await application.initialize()
     try:
         await application.process_update(make_update(bot, "clean up the workspace", message_id=101))
-        keyboard = next(m["reply_markup"] for m in bot.sent if m.get("reply_markup"))
+        keyboard = approvals(bot)[0]["reply_markup"]
         approve = keyboard.inline_keyboard[0][0]
         await application.process_update(make_callback(bot, approve.callback_data))
     finally:
@@ -736,14 +765,14 @@ async def test_a_repaused_approval_card_replies_to_the_requester(config) -> None
     await application.initialize()
     try:
         await application.process_update(make_update(bot, "clean up the workspace", message_id=101))
-        keyboard = next(m["reply_markup"] for m in bot.sent if m.get("reply_markup"))
+        keyboard = approvals(bot)[0]["reply_markup"]
         approve = keyboard.inline_keyboard[0][0]
         bot._sent.clear()
         await application.process_update(make_callback(bot, approve.callback_data))
     finally:
         await application.shutdown()
 
-    cards = [m for m in bot.sent if m.get("reply_markup")]
+    cards = approvals(bot)
     assert len(cards) == 1, "the continuation paused again and drew a fresh card"
     assert cards[0]["reply_to_message_id"] == 101
 
@@ -843,7 +872,7 @@ async def test_tapping_cancel_declines_the_command(config) -> None:
     await application.initialize()
     try:
         await application.process_update(make_update(bot, "clean up the workspace"))
-        keyboard = next(m["reply_markup"] for m in bot.sent if m.get("reply_markup"))
+        keyboard = approvals(bot)[0]["reply_markup"]
         cancel = keyboard.inline_keyboard[0][1]
         await application.process_update(make_callback(bot, cancel.callback_data))
     finally:
@@ -871,7 +900,7 @@ async def test_a_stale_approval_tap_still_resolves(config) -> None:
     await application.initialize()
     try:
         await application.process_update(make_update(bot, "clean up the workspace"))
-        keyboard = next(m["reply_markup"] for m in bot.sent if m.get("reply_markup"))
+        keyboard = approvals(bot)[0]["reply_markup"]
         approve = keyboard.inline_keyboard[0][0]
         await application.process_update(make_callback(bot, approve.callback_data))
     finally:
@@ -926,7 +955,7 @@ async def test_a_group_member_cannot_tap_run_it(config) -> None:
                 user_id=STRANGER,
             )
         )
-        keyboard = next(m["reply_markup"] for m in bot.sent if m.get("reply_markup"))
+        keyboard = approvals(bot)[0]["reply_markup"]
         approve = keyboard.inline_keyboard[0][0]
         await application.process_update(
             make_callback(
@@ -961,7 +990,7 @@ async def test_a_whitelisted_user_cannot_tap_run_it_in_their_own_chat(config) ->
                 bot, "clean up the workspace", chat_id=WHITELISTED_USER, user_id=WHITELISTED_USER
             )
         )
-        keyboard = next(m["reply_markup"] for m in bot.sent if m.get("reply_markup"))
+        keyboard = approvals(bot)[0]["reply_markup"]
         approve = keyboard.inline_keyboard[0][0]
         await application.process_update(
             make_callback(
@@ -1037,7 +1066,7 @@ async def test_the_owner_still_approves_a_pending_action_in_the_group(config) ->
                 user_id=STRANGER,
             )
         )
-        keyboard = next(m["reply_markup"] for m in bot.sent if m.get("reply_markup"))
+        keyboard = approvals(bot)[0]["reply_markup"]
         approve = keyboard.inline_keyboard[0][0]
         await application.process_update(
             make_callback(
@@ -3423,9 +3452,102 @@ def test_step_labels_carry_the_budget_and_what_was_sent() -> None:
     assert step_label("tool", "sendmail") == "🔧 sendmail"
 
 
-async def test_the_step_message_never_carries_a_button(config) -> None:
-    bot, _ = await send(config, [make_reply("four", reasoning=THINKING)], "how many r's?")
-    assert not [m for m in bot.sent if m.get("reply_markup")]
+async def test_the_step_message_offers_only_the_cancel_button(config) -> None:
+    """The live note's one control is ✖ cancel, and it is gone once the turn
+    is over — a finished note must not offer to stop anything."""
+    bot, _ = await send(
+        config,
+        [
+            make_reply("", [("c1", "run_shell", {"command": "echo hi"})]),
+            make_reply("it said hi"),
+        ],
+        "run echo hi",
+    )
+    keyboards = [m["reply_markup"] for m in bot.sent if m.get("reply_markup")]
+    assert len(keyboards) == 1
+    assert [
+        (button.text, button.callback_data)
+        for row in keyboards[0].inline_keyboard
+        for button in row
+    ] == [("✖ cancel", CB_CANCEL)]
+    assert bot.markup_edits, "the finished turn must drop the cancel button"
+
+
+@pytest.mark.parametrize("via", ["button", "command"])
+async def test_the_cancel_spellings_stop_the_running_turn(config, via) -> None:
+    """The tap on ✖ cancel and its /cancel spelling both stop the turn the note
+    reports: the model call in flight is cancelled, nothing more is delivered,
+    and the chat is told."""
+    gate = asyncio.Event()
+    reached = asyncio.Event()
+    stopped = asyncio.Event()
+
+    class GatedLLM(FakeLLM):
+        """Holds the second model call open so the turn is still running."""
+
+        async def complete(self, messages, *, tools=None, on_delta=None):
+            if self.index >= 1:
+                reached.set()
+                try:
+                    await gate.wait()
+                except asyncio.CancelledError:
+                    stopped.set()
+                    raise
+            return await super().complete(messages, tools=tools, on_delta=on_delta)
+
+    application, bot, agent = build(
+        config,
+        [
+            make_reply("", [("c1", "run_shell", {"command": "echo hi"})]),
+            make_reply("never sent"),
+        ],
+    )
+    agent.llm = GatedLLM(list(agent.llm.replies))
+    await application.initialize()
+    try:
+        turn = asyncio.create_task(application.process_update(make_update(bot, "run echo hi")))
+        await asyncio.wait_for(reached.wait(), timeout=5)
+        if via == "button":
+            cancel = next(
+                message["reply_markup"].inline_keyboard[0][0]
+                for message in bot.sent
+                if message.get("reply_markup")
+            )
+            await application.process_update(make_callback(bot, cancel.callback_data))
+        else:
+            await application.process_update(make_update(bot, "/cancel", message_id=2))
+        await asyncio.wait_for(turn, timeout=5)
+    finally:
+        gate.set()
+        await application.shutdown()
+
+    assert "cancelled" in texts(bot).lower()
+    assert "never sent" not in texts(bot)
+    assert any("✖ Cancelled" in edit.get("text", "") for edit in bot.edits)
+    assert bot.markup_edits, "a cancelled note must drop its cancel button"
+    # The model call itself has to stop, not just the delivery of its answer:
+    # a turn that is abandoned mid-await keeps running — and running tools —
+    # behind a chat that has already been told the request was cancelled.
+    assert stopped.is_set(), "the in-flight model call was left running"
+
+
+@pytest.mark.parametrize("via", ["button", "command"])
+async def test_cancelling_an_idle_chat_says_so(config, via) -> None:
+    """Both spellings report an idle chat instead of reaching into a later one."""
+    application, bot, _ = build(config, [])
+    await application.initialize()
+    try:
+        if via == "button":
+            await application.process_update(make_callback(bot, CB_CANCEL))
+        else:
+            await application.process_update(make_update(bot, "/cancel"))
+    finally:
+        await application.shutdown()
+
+    if via == "button":
+        assert "nothing is running here" in str(bot.toasts)
+    else:
+        assert "nothing is running here" in texts(bot)
 
 
 async def test_a_turn_paused_for_approval_keeps_its_step_list(config) -> None:
@@ -3444,9 +3566,12 @@ async def test_a_turn_paused_for_approval_keeps_its_step_list(config) -> None:
     # The note says why it stopped. Without the line it just ends at the tool
     # that needed approval, which reads as the step list being cut off.
     assert bot.edits[-1]["text"].splitlines()[-1] == "⏸ Waiting for your approval"
-    # Exactly one keyboard on the turn: the Confirm/Cancel pair, not a
-    # second button riding on the step message.
-    assert len([m for m in bot.sent if m.get("reply_markup")]) == 1
+    # Two keyboards, two jobs: the note's ✖ cancel for the turn that was
+    # running, and the approval card's run/cancel pair for what comes next.
+    approval = next(m for m in bot.sent if "needs your approval" in m.get("text", ""))
+    assert [b.text for b in approval["reply_markup"].inline_keyboard[0]] == ["run it", "cancel"]
+    # A paused turn is not running, so its note stops offering to cancel it.
+    assert bot.markup_edits, "the paused note must drop its cancel button"
 
 
 async def test_a_finished_turn_never_claims_to_be_waiting(config) -> None:
@@ -3745,7 +3870,7 @@ async def test_an_approved_run_shows_up_in_the_step_list(config) -> None:
     await application.initialize()
     try:
         await application.process_update(make_update(bot, "clean up the workspace"))
-        keyboard = next(m["reply_markup"] for m in bot.sent if m.get("reply_markup"))
+        keyboard = approvals(bot)[0]["reply_markup"]
         approve = keyboard.inline_keyboard[0][0]
         bot._sent.clear()
         bot._edits.clear()

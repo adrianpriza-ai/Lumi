@@ -123,18 +123,24 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(theme::ATTENTION),
         ))
     } else if app.busy {
-        // Codex's status row: `✳ working (1m 05s · esc to interrupt)` — the
-        // spinner and verb carry the attention, the timing sits in dim.
+        // Codex's status row: `✳ working (1m 05s · esc esc to cancel)` — the
+        // spinner and verb carry the attention, the timing sits in dim. After
+        // the first `esc` the hint becomes the question the next press answers.
         let glyph = theme::SPINNER[app.spinner % theme::SPINNER.len()];
         let elapsed = app
             .busy_started_at
             .map(|started| started.elapsed().as_secs())
             .unwrap_or(0);
+        let hint = if app.esc_armed {
+            "esc again to cancel"
+        } else {
+            "esc esc to cancel"
+        };
         Line::from(vec![
             Span::styled(format!(" {glyph} "), Style::default().fg(theme::TEXT)),
             Span::styled("working", Style::default().fg(theme::SECONDARY)),
             Span::styled(
-                format!(" ({}) · esc to interrupt", theme::fmt_elapsed_compact(elapsed)),
+                format!(" ({}) · {hint}", theme::fmt_elapsed_compact(elapsed)),
                 Style::default().fg(theme::MUTED),
             ),
         ])
@@ -362,10 +368,21 @@ mod tests {
         let flat = screen.join("\n");
 
         assert!(flat.contains("working ("), "busy status: {flat}");
-        assert!(flat.contains("esc to interrupt"), "interrupt hint: {flat}");
+        assert!(flat.contains("esc esc to cancel"), "cancel hint: {flat}");
         assert!(flat.contains("working (0s"), "elapsed clock: {flat}");
         // The composer stays live while busy: you can queue the next message.
         assert!(flat.contains("ask lumi…"), "placeholder while busy: {flat}");
+    }
+
+    #[test]
+    fn the_busy_status_asks_for_the_second_esc_once_armed() {
+        let mut app = App::new("test-model".into(), "local".into(), "off".into());
+        app.handle_agent_event(crate::backend::AgentEvent::Busy(true));
+        assert!(!app.press_esc_while_busy());
+
+        let flat = render_screen(&mut app, 80, 24).join("\n");
+        assert!(flat.contains("esc again to cancel"), "armed hint: {flat}");
+        assert!(!flat.contains("esc esc to cancel"), "one hint at a time: {flat}");
     }
 
     #[test]

@@ -479,7 +479,7 @@ async def serve(
 
             if cmd == "quit":
                 # Leaving is not a reason to wait for a long turn: cancel it
-                # the way `esc` does. EOF still settles instead (below), so a
+                # the way `esc esc` does. EOF still settles instead (below), so a
                 # piped `printf … | lumi tui` is not cut off mid-answer.
                 if turn is not None and not turn.done():
                     turn.cancel()

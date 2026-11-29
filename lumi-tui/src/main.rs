@@ -41,6 +41,7 @@ pub fn help_text() -> String {
 - `/tools` — the tools the backend has loaded
 - `/context` — the context window: tokens in use, compactions
 - `/memory` — this chat's long-term memory as it enters the prompt
+- `/cancel` — stop the turn that is running, or say there is nothing to cancel
 - `/reset` — clear the conversation (memory file stays)
 - `/quit` — leave
 
@@ -48,7 +49,7 @@ pub fn help_text() -> String {
 - `enter` send · `shift+enter` (or `ctrl+j`, `alt+enter`) new line
 - `ctrl+t` expand/collapse the thinking + tool traces
 - `↑/↓` input history and multi-line cursor · `pgup/pgdn`, wheel scrollback
-- `y`/`n` answer the approval modal · `esc` cancel the running turn · `ctrl+c` cancel, then quit on empty input"
+- `y`/`n` answer the approval modal · `esc esc` cancel the running turn (the first press arms it, the row says so) · `ctrl+c` cancel at once, then quit on empty input"
         .to_string()
 }
 
@@ -215,6 +216,10 @@ fn handle_key(
     // Ctrl+C: cancel the turn, clear the composer, then quit.
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
         if app.busy {
+            // The one-key stop answers the question a first `esc` was asking,
+            // so it also disarms that `esc`: the row must not keep asking for
+            // a second press of a cancel already sent.
+            app.esc_armed = false;
             let _ = msg_tx.send(AgentMsg::Cancel);
             return false;
         }
@@ -234,7 +239,12 @@ fn handle_key(
 
     match key.code {
         KeyCode::Esc if app.busy => {
-            let _ = msg_tx.send(AgentMsg::Cancel);
+            // Two presses, not one: stopping a turn throws away work that may
+            // be nearly done. The status row shows the armed hint between
+            // them, and `ctrl+c` above is still the one-key stop.
+            if app.press_esc_while_busy() {
+                let _ = msg_tx.send(AgentMsg::Cancel);
+            }
             return false;
         }
         KeyCode::Esc => {

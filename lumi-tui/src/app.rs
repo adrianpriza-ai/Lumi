@@ -315,6 +315,10 @@ pub struct App {
     pub busy: bool,
     /// When the current turn started, for the status row's elapsed clock.
     pub busy_started_at: Option<Instant>,
+    /// A first `esc` under a running turn, waiting for the press that
+    /// confirms it. `ctrl+c` is the one-key stop; this is the deliberate
+    /// two-press gesture, and the status row says when it is armed.
+    pub esc_armed: bool,
     pub spinner: usize,
     /// Approvals the backend has asked and the user has not answered; the
     /// modal shows the front one (§4: queue, answer by explicit id).
@@ -340,6 +344,7 @@ impl App {
             composer: Composer::default(),
             busy: false,
             busy_started_at: None,
+            esc_armed: false,
             spinner: 0,
             approvals: VecDeque::new(),
             model,
@@ -349,6 +354,23 @@ impl App {
             quit: false,
             show_trace: false,
         }
+    }
+
+    /// One `esc` under a running turn. Returns true when it was the second
+    /// press and the caller should cancel.
+    ///
+    /// The first press only arms: stopping a turn throws away work that may be
+    /// nearly finished, so one stray key should not do it. `ctrl+c` stays the
+    /// one-press stop for when that is what you mean. While a turn runs `esc`
+    /// has no other job, so the arm lasts exactly as long as the turn —
+    /// `AgentEvent::Busy` clears it at both ends, and no timer can go stale.
+    pub fn press_esc_while_busy(&mut self) -> bool {
+        if self.esc_armed {
+            self.esc_armed = false;
+            return true;
+        }
+        self.esc_armed = true;
+        false
     }
 
     /// Expand or collapse every trace (`ctrl+t`).
@@ -648,6 +670,9 @@ impl App {
                 self.busy = on;
                 // The clock restarts with every turn; it stops when the turn ends.
                 self.busy_started_at = if on { Some(Instant::now()) } else { None };
+                // A half-pressed `esc esc` belongs to the turn that just ended
+                // (or is starting): it must not carry over to the next one.
+                self.esc_armed = false;
             }
             AgentEvent::ConversationCleared => {
                 self.blocks.clear();
@@ -884,6 +909,28 @@ mod tests {
             .filter(|b| matches!(b, Block::Trace { .. }))
             .count();
         assert_eq!(traces, 2, "one trace per run of activity: {:?}", app.blocks);
+    }
+
+    #[test]
+    fn esc_takes_two_presses_to_cancel_a_turn() {
+        let mut app = App::new(String::new(), String::new(), String::new());
+        app.handle_agent_event(AgentEvent::Busy(true));
+
+        assert!(!app.press_esc_while_busy(), "one esc only arms the cancel");
+        assert!(app.esc_armed);
+        assert!(app.press_esc_while_busy(), "the second esc cancels");
+        assert!(!app.esc_armed, "and the arm is spent");
+        assert!(!app.press_esc_while_busy(), "a third esc starts over");
+    }
+
+    #[test]
+    fn a_turn_ending_disarms_a_half_pressed_esc() {
+        let mut app = App::new(String::new(), String::new(), String::new());
+        app.handle_agent_event(AgentEvent::Busy(true));
+        assert!(!app.press_esc_while_busy());
+
+        app.handle_agent_event(AgentEvent::Busy(false));
+        assert!(!app.esc_armed, "the arm dies with its turn");
     }
 
     #[test]
