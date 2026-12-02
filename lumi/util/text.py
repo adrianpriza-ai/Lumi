@@ -59,6 +59,21 @@ def _open_tags(text: str) -> list[str]:
     return stack
 
 
+def _closes(tags: list[str]) -> str:
+    """Closing tags for *tags*, innermost first, attributes dropped.
+
+    Telegram accepts ``</blockquote>`` but not ``</blockquote expandable>``, so
+    the opener's attribute is split off here — the one place every closer is
+    built (the loop's and the final chunk's).
+    """
+    return "".join(f"</{tag.split(' ', 1)[0]}>" for tag in reversed(tags))
+
+
+def _reopens(tags: list[str]) -> str:
+    """Opening tags for *tags*, outermost first."""
+    return "".join(f"<{tag}>" for tag in tags)
+
+
 def split_message(text: str, limit: int = TELEGRAM_LIMIT - _HEADROOM) -> list[str]:
     """Split *text* into chunks no longer than *limit*.
 
@@ -70,6 +85,11 @@ def split_message(text: str, limit: int = TELEGRAM_LIMIT - _HEADROOM) -> list[st
     with literal junk. When a cut would land inside a block, either the block is
     allowed to finish on this chunk (fences), or the open tags are closed here
     and reopened on the next one. Either way every chunk parses on its own.
+
+    Every pass removes at least one character. When the reopen string would be
+    as long as the text it carried forward — an unbalanced tag stack plus an
+    open fence — the reopen is dropped rather than repeated forever: the chunk
+    is already closed, so the cost is stopped formatting, never content.
     """
     if not text:
         return []
@@ -104,26 +124,33 @@ def split_message(text: str, limit: int = TELEGRAM_LIMIT - _HEADROOM) -> list[st
         # cut, because shrinking can move the boundary back across openers. If
         # even the floor leaves no room (deeply nested markup), balancing is
         # skipped and the sender's fallback degrades that chunk to plain text.
-        def _closes(tags: list[str]) -> str:
-            return "".join(f"</{tag.split(' ', 1)[0]}>" for tag in reversed(tags))
-
-        def _reopens(tags: list[str]) -> str:
-            return "".join(f"<{tag}>" for tag in tags)
-
         open_tags = _open_tags(remaining[:cut])
-        if open_tags:
-            room = limit - len(suffix) - len(_closes(open_tags))
+        closers = _closes(open_tags)
+        if closers:
+            # ``suffix`` may already hold the fence branch's closing fence, and
+            # every character of it counts against the limit.
+            room = limit - len(suffix) - len(closers)
             if cut > room and room >= len(_reopens(open_tags)) + 1:
-                cut = min(cut, room)
+                cut = room
+                # Shrinking can move the boundary back across a tag, so the
+                # stack and its closers are read again at the final cut.
                 open_tags = _open_tags(remaining[:cut])
-            closers = _closes(open_tags)
-            if open_tags and cut + len(closers) <= limit:
+                closers = _closes(open_tags)
+            if cut + len(suffix) + len(closers) <= limit:
                 suffix += closers
                 prefix = _reopens(open_tags) + prefix
 
+        # A zero cut would leave ``remaining`` unchanged; every branch above
+        # produces a positive one, but the loop's progress must not depend on
+        # that holding for every future branch.
+        cut = max(1, cut)
         chunk = (remaining[:cut].rstrip() + suffix).strip()
         if chunk:
             chunks.append(chunk)
+        # Progress: dropping a reopen prefix this long is the difference
+        # between finishing and spinning forever.
+        if len(prefix) >= cut:
+            prefix = ""
         remaining = prefix + remaining[cut:].lstrip("\n")
 
     if remaining.strip():
@@ -132,21 +159,35 @@ def split_message(text: str, limit: int = TELEGRAM_LIMIT - _HEADROOM) -> list[st
         # limit: fitting in a Telegram message matters more than tidy markup.
         if tail.count(_FENCE) % 2 == 1 and len(tail) + len(_FENCE) + 1 <= limit:
             tail += f"\n{_FENCE}"
-        open_tags = _open_tags(tail)
-        closes = "".join(f"</{tag}>" for tag in reversed(open_tags))
+        closes = _closes(_open_tags(tail))
         if closes and len(tail) + len(closes) <= limit:
             tail += closes
         chunks.append(tail)
 
-    return [c for c in chunks if c]
+    return chunks
+
+
+def _fitted_marker(marker: str, max_chars: int) -> str:
+    """*marker*, or the shortest "cut" marker when it cannot fit inside a cap.
+
+    Every caller has already established ``max_chars >= 1``, so ``"…"`` fits.
+    One place keeps "the marker counts against the cap" true for every
+    truncation helper instead of for whichever one was fixed last.
+    """
+    return marker if len(marker) <= max_chars else "…"
 
 
 def truncate(text: str, max_chars: int, marker: str = "\n… [truncated]") -> str:
-    """Hard-cap *text*, keeping the head and telling the reader it was cut."""
+    """Hard-cap *text*, keeping the head and telling the reader it was cut.
+
+    The marker counts against *max_chars*, and when the cap is smaller than the
+    marker it is shortened to fit: a "hard cap" that returned a 14-character
+    marker for a 5-character budget would be no cap at all.
+    """
     if max_chars <= 0 or len(text) <= max_chars:
         return text
-    keep = max(0, max_chars - len(marker))
-    return text[:keep].rstrip() + marker
+    marker = _fitted_marker(marker, max_chars)
+    return text[: max_chars - len(marker)].rstrip() + marker
 
 
 #: Delimiters around content authored outside this conversation — web pages,
@@ -170,10 +211,19 @@ def fence_untrusted(text: str) -> str:
 
 
 def truncate_middle(text: str, max_chars: int, marker: str = "\n…\n") -> str:
-    """Cap *text* keeping both ends — better for logs and stack traces."""
+    """Cap *text* keeping both ends — better for logs and stack traces.
+
+    The same hard-cap rule as :func:`truncate`: the marker counts against
+    *max_chars* and is shortened to fit. With no room for text on either side
+    the result is the marker alone — never ``text[-0:]``, which is the whole
+    string and made the "cap" longer than what it was given.
+    """
     if max_chars <= 0 or len(text) <= max_chars:
         return text
-    keep = max(0, (max_chars - len(marker)) // 2)
+    marker = _fitted_marker(marker, max_chars)
+    keep = (max_chars - len(marker)) // 2
+    if keep <= 0:
+        return marker
     return text[:keep] + marker + text[-keep:]
 
 
@@ -454,5 +504,5 @@ def format_error(exc: BaseException) -> str:
     name = type(exc).__name__
     message = str(exc).strip() or name
     if len(message) > 300:
-        message = message[:300] + "…"
+        message = message[:299] + "…"  # the marker is part of the 300-char cap
     return f"{name}: {message}" if name not in message else message

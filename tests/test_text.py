@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 from lumi.util.text import (
     TELEGRAM_LIMIT,
     escape_html,
@@ -133,6 +135,46 @@ def test_default_limit_leaves_room_for_the_api() -> None:
     assert TELEGRAM_LIMIT == 4096
 
 
+def test_pathological_markup_always_terminates() -> None:
+    """Pins the infinite loop found by fuzzing: unbalanced tags plus an open
+    fence could make the reopen prefix exactly as long as the cut, so
+    ``remaining`` never shrank and ``split_message`` spun forever (which would
+    wedge the bot's event loop, since `reply` calls it synchronously)."""
+    text = (
+        "<b>b`<b>````a a_\n><<pre>`</pre>>\n\n>#a```\n\n_<b><b><</b> &*<pre>#_"
+        "</pre> b>xx<b>#</pre>\n ` *\n</pre>><#_\n\n</pre><_x\n````````</b>``*<"
+    )
+    results: list[list[str]] = []
+
+    def run() -> None:
+        results.append(split_message(text, 40))
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(timeout=5)
+    assert not worker.is_alive(), "split_message did not terminate"
+    assert results and results[0]
+    assert all(len(chunk) <= 40 for chunk in results[0])
+
+
+def test_markup_heavy_chunks_never_exceed_the_limit() -> None:
+    """The fence branch reserved its own closing fence in ``suffix`` but the
+    tag-closer check did not count it, so chunks came back up to four
+    characters over the limit and Telegram rejected them."""
+    text = (
+        "<i><b><pre>*\n\n ```<pre><i><pre>```</pre>\n\n>\n\n<i>><pre>`<https://example.com\n"
+        "<b>\n<b> </pre>`<</i>*<pre>`</pre> <i><pre></b><b>https://example.com</pre>```<b>a`a"
+        "<pre><i>\n\nhttps://example.com```</i><pre>```</b>\nhttps://example.com\n&\n</pre>* "
+        "<i>a<i>ahttps://example.com<i>a\n\n< <i>#</pre>></b><bb`a</i><pre>`&\nbb </pre></i>*>"
+    )
+    for limit in (20, 40, 80):
+        chunks = split_message(text, limit)
+        assert len(chunks) > 1
+        assert all(len(chunk) <= limit for chunk in chunks), (
+            f"limit {limit} violated: {[len(c) for c in chunks]}"
+        )
+
+
 # --------------------------------------------------------------------------- #
 # truncation
 # --------------------------------------------------------------------------- #
@@ -148,11 +190,47 @@ def test_truncate_marks_the_cut() -> None:
     assert "truncated" in result
 
 
+def test_truncate_never_returns_more_than_the_cap() -> None:
+    """A cap smaller than the marker used to return the marker itself — 14
+    characters for a 5-character budget — which is not a hard cap at all."""
+    text = "abcdefghijklmnopqrstuvwxyz" * 4
+    for cap in range(1, 30):
+        result = truncate(text, cap)
+        assert len(result) <= cap, f"cap {cap} returned {len(result)} chars: {result!r}"
+    assert truncate("abcdefghij", 5) == "abcd…"
+    assert truncate("abcdefghij", 1) == "…"
+
+
 def test_truncate_middle_keeps_both_ends() -> None:
     result = truncate_middle("START" + "y" * 500 + "END", 100)
     assert result.startswith("START")
     assert result.endswith("END")
     assert len(result) <= 100
+
+
+def test_the_last_chunk_closes_an_expandable_quote_with_a_valid_tag() -> None:
+    """Telegram accepts </blockquote>, not </blockquote expandable>. The final
+    chunk used to build its closer from the raw open-tag text, so a message
+    ending inside an expandable quote was rejected and sent as plain text."""
+    chunks = split_message("<blockquote expandable>" + "y" * 400, 120)
+    assert len(chunks) > 1
+    assert all(len(chunk) <= 120 for chunk in chunks)
+    joined = "".join(chunks)
+    assert "</blockquote expandable>" not in joined
+    assert joined.rstrip().endswith("</blockquote>")
+
+
+def test_truncate_middle_never_returns_more_than_the_cap() -> None:
+    """Same hard cap as ``truncate``: a marker longer than the budget used to
+    come back whole, and ``keep == 0`` made ``text[-0:]`` append the entire
+    string — returning *more* than the text it was asked to shorten."""
+    text = "START" + "y" * 200 + "END"
+    for cap in range(1, 30):
+        result = truncate_middle(text, cap)
+        assert len(result) <= cap, f"cap {cap} returned {len(result)} chars: {result!r}"
+        assert result != text
+    assert truncate_middle(text, 1) == "…"
+    assert len(truncate_middle(text, 2)) <= 2
 
 
 # --------------------------------------------------------------------------- #
@@ -239,6 +317,56 @@ def test_sanitize_plus_bridge_is_idempotent() -> None:
     twice = sanitize_html(once)
     assert once == twice
     assert "&amp;amp;" not in twice
+
+
+# --------------------------------------------------------------------------- #
+# backticks through the bot's outbound pipeline
+# --------------------------------------------------------------------------- #
+
+
+def _formatted_reply(text: str) -> str:
+    """The reply string the bot builds before splitting.
+
+    Kept in the bot's order (code, then tables, then bold) so these tests fail
+    if the passes are ever reordered or one is dropped.
+    """
+    return markdown_bold_to_html(markdown_table_to_html(markdown_code_to_html(text)))
+
+
+def test_an_inline_span_becomes_code_not_a_literal_backtick() -> None:
+    """A model writing Markdown inline code gets a real <code> span; the
+    backticks themselves must not survive as visible characters."""
+    assert _formatted_reply("run `ls -la` now") == "run <code>ls -la</code> now"
+
+
+def test_an_unclosed_backtick_stays_literal_text() -> None:
+    """One lone backtick is prose, not a code span: guessing where it should
+    close would swallow the rest of the message into <code>."""
+    text = "it's a ` mystery, not code"
+    assert _formatted_reply(text) == text
+
+
+def test_a_fenced_block_becomes_pre_and_the_fence_disappears() -> None:
+    """A fence from smaller-model output has to reach Telegram as one block,
+    with its contents escaped rather than parsed as markup. The sanitizer check
+    is the sendable half: escaping must survive the final pass unchanged, so
+    the entities are neither reverted nor escaped twice."""
+    out = _formatted_reply('look:\n```python\nprint("<a & b>")\n```\nend')
+    assert out == 'look:\n<pre>print("&lt;a &amp; b&gt;")</pre>\nend'
+    assert sanitize_html(out) == out
+
+
+def test_a_code_span_split_at_the_limit_is_balanced_on_every_chunk() -> None:
+    """The formatter runs first and the splitter second, so a span wider than a
+    message is cut inside <code>. Each chunk must close and reopen the tag:
+    an unbalanced chunk is rejected by Telegram, and its text is lost."""
+    body = "x" * 300
+    chunks = split_message(_formatted_reply(f"see `{body}` here"), 120)
+    assert len(chunks) > 1
+    for chunk in chunks:
+        assert len(chunk) <= 120, f"limit violated: {len(chunk)} chars"
+        assert chunk.count("<code>") == chunk.count("</code>")
+    assert "".join(chunks).count("x") == len(body), "code content was dropped at a cut"
 
 
 # --------------------------------------------------------------------------- #
@@ -387,4 +515,7 @@ def test_format_error_without_a_message() -> None:
 
 
 def test_format_error_truncates_a_huge_message() -> None:
-    assert len(format_error(ValueError("x" * 5000))) < 400
+    """300 is the message cap, and the mark has to live inside it."""
+    result = format_error(ValueError("x" * 5000))
+    assert result.endswith("…")
+    assert len(result) <= len("ValueError: ") + 300
