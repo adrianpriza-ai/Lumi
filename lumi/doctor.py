@@ -489,8 +489,8 @@ def run_checks(config: Config, registry: ToolRegistry | None = None) -> list[Che
         )
         if size["over"]:
             detail += (
-                f" — over the {size['budget']:,}-char budget, so the oldest "
-                f"{size['dropped']} are not sent (raise llm.max_memory_chars)"
+                f" — over the {size['budget']:,}-char budget, so {size['withheld']} "
+                f"not sent (raise llm.max_memory_chars)"
             )
         checks.append(Check("memory", WARN if size["over"] else OK, detail))
     except Exception as exc:  # noqa: BLE001

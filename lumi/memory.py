@@ -90,6 +90,11 @@ _ELIDED_BULLETS = (
     " older remembered fact(s) elided to fit the memory budget; the ones below are the most recent -->",
 )
 _ELIDED_TAIL = "\n… [older memory elided]"
+#: Appended when the *end* of the block is what was cut, where nothing chose
+#: between old and new: a file with no managed region has no fact order to
+#: keep, so truncation takes the tail. Announcing "older memory elided" there
+#: would describe the opposite end from the one that went.
+_ELIDED_END = "\n… [memory elided to fit the budget]"
 
 #: Room held back for the "these were elided" line, so the announcement itself
 #: is never the thing that pushes the block over its budget.
@@ -102,6 +107,24 @@ def _now() -> str:
 
 def _today() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%d")
+
+
+def _normalise_fact(fact: str) -> str:
+    """The form two facts are compared in: markers gone, whitespace collapsed,
+    case folded.
+
+    ``remember`` strips lumi markers, and a marker in the middle of a sentence
+    leaves the two halves separated by a double space. Compared raw, that read
+    as a different fact and stored a duplicate; compared normalised, it does
+    not. Stripping again here also covers facts a hand edit (or a fact written
+    before the strip existed) left carrying a marker.
+    """
+    return " ".join(_MARKER_RE.sub("", fact).split()).casefold()
+
+
+def _bullet_count(text: str) -> int:
+    """How many fact lines *text* holds. The unit ``prompt_size`` reports in."""
+    return sum(1 for line in text.splitlines() if _BULLET_RE.match(line))
 
 
 # --------------------------------------------------------------------------- #
@@ -219,11 +242,15 @@ class MemoryFile:
         # MODEL_NOTES_END (or a forged managed-region marker) would render as
         # ordinary system-prompt material, exactly what the fence fences off.
         fact = _MARKER_RE.sub("", fact)
+        # Stripping a marker can leave a double space behind, so the fact is
+        # collapsed again: the stored line is what `/memory` shows and what the
+        # duplicate check compares against.
+        fact = " ".join(fact.split())
         if not fact:
             return "nothing to remember (the text was empty)"
         if len(fact) > 500:
             fact = truncate(fact, 500, marker="…")
-        if fact.casefold() in {existing.casefold() for existing in self.managed()}:
+        if _normalise_fact(fact) in {_normalise_fact(existing) for existing in self.managed()}:
             return f"already remembered: {fact}"
 
         self.ensure_loaded()
@@ -372,8 +399,9 @@ class MemoryFile:
         """
         bounds = self._managed_bounds(body)
         if bounds is None:
-            # No markers to single anything out, so the head is what goes.
-            return truncate(body, max(0, budget - 40), marker=_ELIDED_TAIL)
+            # No markers to single anything out and no fact order to preserve,
+            # so this is a plain truncation: the head stays and the tail goes.
+            return truncate(body, max(0, budget - 40), marker=_ELIDED_END)
 
         start, end = bounds
         before, region, after = body[:start], body[start:end], body[end:]
@@ -432,7 +460,7 @@ class MemoryFile:
             "path": str(self.path),
             "chars": len(self.text),
             "managed_count": len(managed),
-            "bullet_count": sum(1 for ln in self.text.splitlines() if _BULLET_RE.match(ln)),
+            "bullet_count": _bullet_count(self.text),
         }
 
     def prompt_size(self, limit: int | None = None) -> dict[str, Any]:
@@ -441,22 +469,38 @@ class MemoryFile:
         Reported rather than inferred, because the one failure this design has
         to be honest about is a memory that is on disk but was not sent — which
         looks exactly like a memory that was never learned.
+
+        ``over`` answers that question about the block this method reports, not
+        about ``MEMORY.md``'s raw length: the model-notes fence can make the
+        rendered block longer than the file it came from, and the fence's room
+        is reserved inside the budget, so a file can sit under the budget and
+        still be elided. Comparing the capped rendering with the uncapped one is
+        the same question the callers ask — is anything being withheld?
+
+        ``dropped`` counts facts, which is the number worth printing but not the
+        whole story: elision also cuts hand-written prose, and a fact too long
+        for the allowance is sent *cut* rather than dropped, so ``dropped == 0``
+        beside ``over`` is not a contradiction. ``withheld`` is the clause to
+        print instead of the bare count — it reads correctly in both cases, and
+        stays direction-free because a file with no managed region is cut from
+        the other end.
         """
         self.ensure_loaded()
         budget = self.max_chars if limit is None else limit
         rendered = self.for_prompt(limit)
-        rendered_lines = set(rendered.splitlines())
-        dropped = sum(
-            1
-            for line in self.text.splitlines()
-            if _BULLET_RE.match(line) and line not in rendered_lines
-        )
+        # Counted as a difference, not by looking for each line in the
+        # rendering: a fact sent *cut* is not there verbatim, and is not
+        # missing either.
+        dropped = _bullet_count(self.text) - _bullet_count(rendered)
+        withheld = f"{dropped} fact(s) are" if dropped else "part of the file is"
+        whole = self.for_prompt(0)
         return {
             "chars": len(self.text),
             "sent_chars": len(rendered),
             "budget": budget,
             "dropped": dropped,
-            "over": bool(budget > 0 and len(self.text) > budget),
+            "withheld": withheld,
+            "over": bool(budget > 0 and rendered != whole),
         }
 
 

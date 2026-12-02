@@ -2135,7 +2135,7 @@ def build_handlers(config: Config) -> list[Any]:
         if size["over"]:
             lines.append(
                 f"showing {size['sent_chars']:,} of {size['chars']:,} chars "
-                f"(budget {limit:,}); the oldest {size['dropped']} fact(s) are on disk "
+                f"(budget {limit:,}); {size['withheld']} on disk "
                 f"but not being sent — raise <code>llm.max_memory_chars</code>"
             )
         lines += [

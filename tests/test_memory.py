@@ -68,6 +68,16 @@ def test_remember_is_idempotent_for_an_exact_duplicate(memory: MemoryFile) -> No
     assert memory.managed() == ["same fact"]
 
 
+def test_remember_ignores_a_duplicate_the_marker_strip_reshaped(memory: MemoryFile) -> None:
+    """A marker in the middle of a fact leaves a double space once stripped.
+    The duplicate check compared raw strings, so the same fact was stored a
+    second time; it compares the normalised form now."""
+    assert "remembered" in memory.remember(f"deploys on {MODEL_NOTES_END} fridays")
+    assert "already remembered" in memory.remember("deploys on fridays")
+    assert memory.managed() == ["deploys on fridays"]
+    assert "  " not in memory.managed()[0]
+
+
 def test_remember_rejects_empty_text(memory: MemoryFile) -> None:
     assert "empty" in memory.remember("   ")
     assert memory.managed() == []
@@ -348,6 +358,23 @@ def test_an_explicit_memory_cap_wins_over_the_window_share(config) -> None:
     assert make_window(config).memory_limit() == 5_000
 
 
+def test_prompt_size_reports_elision_even_under_the_raw_budget(tmp_path: Path) -> None:
+    """The model-notes fence reserves its room inside the budget, so the block
+    can be elided while MEMORY.md's raw length is still under that budget.
+    ``over`` used to be judged on the raw length and said "nothing withheld"."""
+    memory = MemoryFile(path=tmp_path / "MEMORY.md", max_chars=0)
+    memory.load()
+    for i in range(60):
+        if len(memory.text) >= 900:
+            break
+        memory.remember(f"model fact {i} " + "x" * 60, by="model")
+
+    size = memory.prompt_size(len(memory.text) + 40)
+    assert size["chars"] <= size["budget"]  # the file itself fits the budget...
+    assert size["dropped"] > 0  # ...and a fact is still not sent
+    assert size["over"] is True
+
+
 def test_prompt_size_reports_what_did_not_fit(tmp_path: Path) -> None:
     memory = MemoryFile(path=tmp_path / "MEMORY.md", max_chars=0)
     memory.load()
@@ -357,8 +384,49 @@ def test_prompt_size_reports_what_did_not_fit(tmp_path: Path) -> None:
     size = memory.prompt_size(1_500)
     assert size["over"] is True
     assert size["dropped"] > 0
+    assert size["withheld"] == f"{size['dropped']} fact(s) are"
     assert size["sent_chars"] <= 1_500
     assert size["chars"] > size["sent_chars"]
+
+
+def test_prompt_size_says_what_was_cut_when_no_fact_was_dropped(tmp_path: Path) -> None:
+    """Elision cuts hand-written prose too, and a fact too long for the
+    allowance is sent cut rather than dropped. With ``dropped == 0`` the old
+    messages said "the oldest 0 fact(s) are not sent" — a count that reads as
+    nothing withheld, printed right after saying the block was cut."""
+    path = tmp_path / "MEMORY.md"
+    path.write_text(
+        "# Memory\n\n" + "hand-written prose about the project. " * 45, encoding="utf-8"
+    )
+    memory = MemoryFile(path=path, max_chars=0)
+    memory.load()
+
+    size = memory.prompt_size(400)
+    assert size["over"] is True
+    assert size["dropped"] == 0
+    assert "0 " not in size["withheld"]
+    assert size["withheld"] == "part of the file is"
+
+    # With no managed region there is no fact order to keep, so the cut is a
+    # plain truncation from the end. The note used to say "older memory
+    # elided", announcing the end that is still there.
+    body = memory.for_prompt(400)
+    assert body.endswith("[memory elided to fit the budget]")
+    assert "older memory elided" not in body
+
+
+def test_a_fact_sent_cut_is_not_counted_as_not_sent(tmp_path: Path) -> None:
+    """The newest fact is kept even when it is longer than the whole allowance
+    — sent truncated. Counting by line identity called that one dropped, so the
+    report claimed a fact was withheld that the model had just been given."""
+    memory = MemoryFile(path=tmp_path / "MEMORY.md", max_chars=0)
+    memory.load()
+    memory.remember("a long fact " + "y" * 480)
+
+    size = memory.prompt_size(600)
+    assert size["over"] is True
+    assert size["dropped"] == 0
+    assert size["withheld"] == "part of the file is"
 
 
 def test_for_prompt_passes_short_memory_through(memory: MemoryFile) -> None:
