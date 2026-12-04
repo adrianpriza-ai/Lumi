@@ -385,6 +385,25 @@ def test_validate_accepts_a_documented_context_target(config) -> None:
     assert not [p for p in validate(config) if "context_target" in p]
 
 
+def test_validate_flags_an_out_of_range_auto_compact_percent(config) -> None:
+    config.llm.auto_compact_percent = 101  # above 100
+    assert any("auto_compact_percent" in p for p in validate(config))
+    config.llm.auto_compact_percent = -1  # below 0
+    assert any("auto_compact_percent" in p for p in validate(config))
+
+
+@pytest.mark.parametrize("percent", [0, 70, 100])
+def test_validate_accepts_a_documented_auto_compact_percent(config, percent: int) -> None:
+    config.llm.auto_compact_percent = percent
+    assert not [p for p in validate(config) if "auto_compact_percent" in p]
+
+
+def test_the_env_sets_the_auto_compact_percent(project, monkeypatch) -> None:
+    """The knob is an ordinary ``LUMI__LLM__`` override, like every other one."""
+    monkeypatch.setenv("LUMI__LLM__AUTO_COMPACT_PERCENT", "70")
+    assert load_config(project).llm.auto_compact_percent == 70
+
+
 def test_validate_names_the_tool_budgets_zero_semantics(config) -> None:
     """A negative tool budget is the same mistake as any other negative limit,
     but 0 means something different for it: one tool-less wrap-up call per

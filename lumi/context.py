@@ -40,6 +40,16 @@ candidate, so a soft target can never cost the bot its identity or what it
 knows. With the default ``context_target = 1.0`` the target sits on the hard
 budget and behaviour is exactly what it was before the target existed.
 
+``llm.auto_compact_percent`` is the same line spelled the way an owner reads
+``/status``: a percentage of the usable budget. 0 (the default) leaves the
+target alone; 70 condenses the oldest turns as soon as a chat reaches 70% of
+the budget rather than when it runs out of room. It is a *trigger*, not the
+landing point: where trimming lands is ``context_target``, and when the owner
+has not set one the landing defaults to half the usable budget (never above
+the trigger). So 70 condenses at 70% and trims back to 50% — the hysteresis
+that stops a long chat from re-summarising at every crossing — and a
+``context_target`` set below the trigger is honoured as written.
+
 Memory is bounded by construction: a conversation cannot exceed the window it
 was assembled for, the transcript is read tail-first rather than whole, and
 only ``llm.max_conversations`` chats are held at once — an evicted chat
@@ -117,6 +127,13 @@ Output the record and nothing else."""
 #: that eats the window it was written to protect.
 SUMMARY_MAX_CHARS = 8_000
 
+#: Where the conversation lands after an auto-compact, as a share of the
+#: usable budget, when the owner has not set a ``context_target`` of their
+#: own. Capped by the trigger: 70 condenses at 70% and trims back to here —
+#: 50% — so the next crossing is a further 20 points away instead of
+#: happening on the very next turn.
+DEFAULT_COMPACT_LANDING = 0.5
+
 #: What share of the context window the long-term memory file may take when
 #: ``llm.max_memory_chars`` does not say otherwise. An eighth leaves the rest
 #: for the conversation, which is the part that is actually the point.
@@ -133,6 +150,13 @@ class ContextReport:
     #: the usable budget. Equal to ``budget`` means "no soft target": the hard
     #: floor is in charge, which is the pre-target behaviour.
     target: int = 0
+    #: The auto-compact trigger in tokens: condensing starts above this line,
+    #: and between it and :attr:`target` sits the hysteresis band. Equal to
+    #: ``target`` when auto-compact is off.
+    trigger: int = 0
+    #: ``llm.auto_compact_percent`` in force: 0 means no early trigger and the
+    #: conversation is condensed only at the hard budget.
+    auto_compact: int = 0
     window: int = 0
     messages: int = 0
     chars: int = 0
@@ -162,6 +186,19 @@ class ContextReport:
                 "older messages are trimmed back to here; the system prompt and "
                 "memory are never touched",
             )
+        if self.auto_compact:
+            line = (
+                f"auto-compact: condenses at {self.auto_compact}% of the usable budget "
+                f"(~{int(self.budget * self.auto_compact / 100):,} tokens)"
+            )
+            if 0 < self.target < self.trigger and self.budget > 0:
+                line += (
+                    f", then trims back to the fill target ({self.target / self.budget:.0%}) — "
+                    "so the next crossing is a full trigger-to-target span away"
+                )
+            else:
+                line += ", before the hard limit is reached"
+            out.insert(1, line)
         if self.summarised or self.elided or self.dropped:
             out.append(
                 f"condensed: {self.summarised} message(s) summarised · "
@@ -237,7 +274,13 @@ class ContextWindow:
     """
 
     def __init__(
-        self, config: Any, *, llm: Any = None, history: Any = None, client_of: Any = None
+        self,
+        config: Any,
+        *,
+        llm: Any = None,
+        history: Any = None,
+        client_of: Any = None,
+        summary_llm: Any = None,
     ) -> None:
         self.config = config
         self.llm = llm
@@ -246,10 +289,21 @@ class ContextWindow:
         #: model by ``/model`` summarises with that model too, and its budget
         #: follows the model's declared limits (see ``*_for``).
         self.client_of = client_of
+        #: Optional dedicated summariser from ``llm.summary_model``. It wins
+        #: over the chat's own model — an explicit override is the whole point
+        #: of the setting — and over the configured ``[llm]`` client below.
         #: Chars per token, corrected by :meth:`observe` once the provider has
         #: reported a real prompt size.
         self._chars_per_token = max(1.0, float(config.llm.chars_per_token))
         self._calibrated = False
+        self.summary_llm = summary_llm
+        if self.auto_compact_percent and not getattr(config.llm, "compaction", True):
+            # Legal, and worth naming: with summarising off, the trigger trims
+            # the oldest turns away verbatim instead of condensing them.
+            log.warning(
+                "llm.auto_compact_percent is set but llm.compaction is false: the oldest "
+                "turns will be dropped at that percent instead of summarised"
+            )
 
     # -- budget ------------------------------------------------------------ #
 
@@ -281,22 +335,40 @@ class ContextWindow:
         return max(256, self.window_for(conv) - self.headroom_for(conv))
 
     @property
+    def auto_compact_percent(self) -> int:
+        """``llm.auto_compact_percent``, normalised: 0 (off) or 1-100.
+
+        The share of the usable budget at which condensing starts, spelled as
+        a percentage because that is the number ``/status`` shows. Anything
+        outside 1-100 reads as off — the pre-knob behaviour — for the same
+        reason a broken ``context_target`` falls back to 1.0: a mistyped
+        setting must never be able to make the window smaller than it is.
+        """
+        try:
+            percent = int(getattr(self.config.llm, "auto_compact_percent", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+        return percent if 0 < percent <= 100 else 0
+
+    @property
     def target(self) -> int:
-        """Tokens the conversation *tries* to stay under: ``context_target`` of
-        the hard **budget** (``window - headroom``), not of the raw window.
+        """Tokens the conversation *tries* to stay under: the landing point.
 
-        This is the fill line — the older messages are trimmed back to here
-        whenever the conversation drifts above it. Derived from the budget so
-        it can only ever be *below* the floor, never above: 1.0 (the default)
-        puts the target exactly on the budget, which leaves the hard floor in
-        charge and preserves the pre-target behaviour exactly, and no value can
-        make the request exceed the provider's real limit.
+        This is **not** the trigger. ``auto_compact_percent`` decides *when*
+        condensing starts; this decides where the conversation is trimmed
+        *back to* once it has. Derived from the budget so it can only ever be
+        *below* the floor, never above, and never above the trigger either:
+        the two settings cannot disagree about which line is lower.
 
-        A value outside ``(0.0, 1.0]`` is a misconfiguration, and it falls back
-        to 1.0 — the pre-target behaviour. It must never fall back to the
-        floor: a negative target would otherwise crush the conversation down to
-        the system prompt and its tail, which is the one outcome a bad setting
-        should not be able to cause.
+        A ``context_target`` the owner actually set (anything in ``(0.0,
+        1.0)``) is honoured as written, capped by the trigger. Left at the
+        1.0 default, the landing is :data:`DEFAULT_COMPACT_LANDING` of the
+        budget when auto-compact is on — the hysteresis pair, trigger 70 and
+        landing 50 — and the hard budget when it is off, which is the
+        pre-knob behaviour. A value outside ``(0.0, 1.0]`` is a
+        misconfiguration and falls back to 1.0: it must never fall back to
+        the floor, because a negative target would crush the conversation
+        down to the system prompt and its tail.
         """
         return self._target_from(self.budget)
 
@@ -310,7 +382,38 @@ class ContextWindow:
             fraction = 1.0
         if not 0.0 < fraction <= 1.0:
             fraction = 1.0
+        percent = self.auto_compact_percent
+        if percent:
+            trigger = percent / 100
+            if fraction >= 1.0:
+                # The owner left the landing point to us: half the usable
+                # budget, never above the trigger.
+                fraction = min(DEFAULT_COMPACT_LANDING, trigger)
+            else:
+                # An opinion of their own — honoured, but never above the
+                # trigger, and 100% must stay the hard budget.
+                fraction = min(fraction, trigger)
         return max(256, int(budget * fraction))
+
+    @property
+    def trigger(self) -> int:
+        """Tokens at which condensing *starts*: the ``auto_compact_percent``
+        line, or the fill target when auto-compact is off.
+
+        Between the landing point and this line nothing happens — that gap is
+        the hysteresis. Above it, :meth:`prepare` condenses and trims back to
+        the target.
+        """
+        return self._trigger_from(self.budget)
+
+    def trigger_for(self, conv: Any) -> int:
+        return self._trigger_from(self.budget_for(conv))
+
+    def _trigger_from(self, budget: int) -> int:
+        percent = self.auto_compact_percent
+        if not percent:
+            return self._target_from(budget)
+        return max(256, int(budget * percent / 100))
 
     @property
     def budget(self) -> int:
@@ -324,8 +427,9 @@ class ContextWindow:
 
     @property
     def effective_budget(self) -> int:
-        """What the conversation is actually trimmed to: the target, which is
-        never above the hard budget. Every trim pass measures against this."""
+        """What the conversation is actually trimmed to: the landing point,
+        which is never above the trigger or the hard budget. Every trim pass
+        measures against this."""
         return self.target
 
     def effective_budget_for(self, conv: Any) -> int:
@@ -543,6 +647,13 @@ class ContextWindow:
         trim_over = estimated - effective_budget
         hard_over = estimated - self.budget_for(conv)
         if trim_over <= 0 and hard_over <= 0:
+            return
+        # The hysteresis band: under the trigger (auto-compact off, so this is
+        # the fill line itself and the check above already covers it) nothing
+        # moves, however far above the landing point the conversation sits.
+        # Without this, trigger and landing would be the same line and a long
+        # chat would re-summarise at every crossing.
+        if estimated <= self.trigger_for(conv) and hard_over <= 0:
             return
 
         before = len(conv.messages)
@@ -763,9 +874,12 @@ class ContextWindow:
             {"role": "system", "content": instructions},
             {"role": "user", "content": body},
         ]
-        # The chat's own model when /model switched it — a summariser the
-        # switched chat cannot reach is a summariser that never runs.
-        client = self.client_of(conv) if self.client_of is not None else None
+        # Precedence: the configured summariser, then the chat's own model
+        # when /model switched it — a summariser the switched chat cannot
+        # reach is a summariser that never runs — then the default client.
+        client = self.summary_llm
+        if client is None and self.client_of is not None:
+            client = self.client_of(conv)
         try:
             reply = await (client or self.llm).complete(request, tools=None)
         except LLMError as exc:
@@ -870,11 +984,37 @@ class ContextWindow:
 
     # -- reporting --------------------------------------------------------- #
 
+    def compaction_note(self, conv: Any, before: tuple[int, int]) -> str:
+        """What this turn's condensing did, as a line the chat can be shown.
+
+        *before* is ``(conv.summarised, conv.dropped)`` captured at the top of
+        the turn; the delta is what this turn cost the transcript. Eliding old
+        tool output is deliberately not reported — it is routine bookkeeping
+        the model never misses, and a notice for it would fire on half the
+        busy turns. A condensing pass, by contrast, is the moment the
+        verbatim past stops existing, and that is worth one line.
+        """
+        summarised = conv.summarised - before[0]
+        dropped = conv.dropped - before[1]
+        if summarised <= 0 and dropped <= 0:
+            return ""
+        parts = []
+        if summarised:
+            parts.append(f"{summarised} earlier message(s) summarised into a record")
+        if dropped:
+            parts.append(f"{dropped} dropped")
+        return (
+            "[context compacted] the older part of this conversation was condensed "
+            "to make room: " + ", ".join(parts) + "."
+        )
+
     def report(self, conv: Any) -> ContextReport:
         return ContextReport(
             tokens=self.estimate(conv.messages),
             budget=self.budget_for(conv),
             target=self.target_for(conv),
+            trigger=self.trigger_for(conv),
+            auto_compact=self.auto_compact_percent,
             window=self.window_for(conv),
             messages=len(conv.messages),
             chars=sum(content_chars(m) for m in conv.messages),
@@ -918,6 +1058,7 @@ def _as_transcript(messages: list[dict[str, Any]]) -> str:
 __all__ = [
     "ContextWindow",
     "ContextReport",
+    "DEFAULT_COMPACT_LANDING",
     "ELIDED_NOTE",
     "ELIDED_FLAG",
     "MESSAGE_OVERHEAD_TOKENS",

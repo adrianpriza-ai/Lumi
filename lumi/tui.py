@@ -203,6 +203,8 @@ def _emit_turn(send: Callable[[dict[str, Any]], None], result: Any) -> None:
             "streamed": bool(result.streamed),
         }
     )
+    if getattr(result, "notice", ""):
+        send({"ev": "notice", "text": result.notice})
     send({"ev": "turn_done"})
 
 

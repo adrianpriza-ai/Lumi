@@ -353,6 +353,13 @@ def _render_config(config: Config, memory_limit: int) -> str:
     # file is bounded by its share of the window rather than sent whole.
     ceiling = f"{llm.max_tokens:,}" if llm.max_tokens > 0 else "provider default (no cap sent)"
     memory_cap = f"{memory_limit:,} chars"
+    # The landing point auto-compact trims back to, mirroring
+    # lumi.context.DEFAULT_COMPACT_LANDING: half the usable budget unless the
+    # owner set a context_target of their own, and never above the trigger.
+    compact_landing = min(
+        llm.context_target if 0.0 < llm.context_target < 1.0 else 0.5,
+        llm.auto_compact_percent / 100 if llm.auto_compact_percent else 1.0,
+    )
     if llm.max_memory_chars <= 0:
         memory_cap += " (an eighth of the effective context target)"
     web_content = f"{web.max_content_chars:,} chars" if web.max_content_chars > 0 else "uncapped"
@@ -374,11 +381,23 @@ def _render_config(config: Config, memory_limit: int) -> str:
             f"- context: {llm.context_window:,} token window, {llm.context_headroom:,} held back"
             f" · keep {llm.context_keep_recent} recent"
             f" · compaction {'on' if llm.compaction else 'off'}"
-            f" · {llm.max_conversations} chats in memory"
+            + (
+                f" · summariser {escape_html(llm.summary_model.strip())}"
+                if llm.summary_model.strip()
+                else ""
+            )
+            + f" · {llm.max_conversations} chats in memory"
             + (
                 f"\n- fill target: {llm.context_target:.0%} of the usable budget"
                 " — older messages trimmed back to it; system prompt and memory untouched"
                 if 0.0 < llm.context_target < 1.0
+                else ""
+            )
+            + (
+                f"\n- auto-compact: condenses at {llm.auto_compact_percent}% of the usable"
+                f" budget — trims back to {compact_landing:.0%} (the landing point;"
+                " context_target overrides)"
+                if llm.auto_compact_percent
                 else ""
             ),
             f"- agent: {llm.max_tool_iterations} tool iterations"
@@ -1835,6 +1854,12 @@ async def deliver(
     # channel failed, so flush it here rather than dropping it.
     for message in result.messages:
         await reply(update, message, reply_to_message_id=reply_to_message_id)
+
+    # Compaction happened before the answer, so the note goes first: the chat
+    # should know the verbatim past was condensed before reading what was
+    # built on top of it.
+    if result.notice:
+        await reply(update, f"<i>{escape_html(result.notice)}</i>")
 
     if result.text:
         await reply(update, result.text, reply_to_message_id=reply_to_message_id)

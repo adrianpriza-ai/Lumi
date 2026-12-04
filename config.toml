@@ -72,6 +72,11 @@ context_headroom = 16000
 context_keep_recent = 12
 # Soft fill target as a fraction of the usable budget. 1.0 = hard budget only.
 context_target = 1.0
+# Condense the oldest turns as soon as a chat reaches this percent of the
+# usable budget (window - headroom) instead of waiting for the hard limit.
+# 0 = off. 70 keeps a third of the budget free for the turn being answered;
+# it is the same fill /status reports, so 70 here reads as 70% there.
+#   auto_compact_percent = 70
 # Summarise the oldest messages before dropping them.
 compaction = true
 # Chats kept in memory at once.

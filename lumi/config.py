@@ -267,16 +267,43 @@ class LLMConfig:
     #: (0.0-1.0). Above this share the older messages are trimmed — oldest
     #: first, and only ever messages: the system prompt (personality,
     #: instructions, long-term memory) is never touched. 1.0 (the default)
-    #: keeps the old behaviour, trimming only against the hard
-    #: ``window - headroom`` floor. 0.7 is a good ceiling for long chats: it
-    #: leaves a third of the usable budget as slack, so a late turn is never
-    #: the one that tips the request over the provider's limit. Anything below
-    #: the hard floor wins; the target never raises it.
+    #: means "no opinion of your own": with ``auto_compact_percent`` off the
+    #: fill line stays on the hard ``window - headroom`` floor, and with it on
+    #: the landing point is half the usable budget (capped by the trigger) —
+    #: see that setting. An explicit value below 1.0 always wins: ``0.7`` trims
+    #: older turns back to 70% of the usable budget. Anything below the hard
+    #: floor wins; the target never raises it.
     context_target: float = 1.0
+    #: Auto-compact trigger, as a percentage of the usable budget
+    #: (``context_window - context_headroom``) — the same fill ``/status`` and
+    #: ``/context`` report, so a 70 here is the 70% seen in chat. 0 (the
+    #: default) turns it off and the conversation is condensed only when it
+    #: reaches the hard budget, exactly as before. Set 70 and the oldest turns
+    #: are condensed as soon as a chat reaches 70% of that budget, which keeps
+    #: the rest free for the turn being answered instead of spending the whole
+    #: window first and condensing under pressure. A bare number: ``70``, not
+    #: ``70%``.
+    #:
+    #: This is the *trigger* only. Where the conversation is trimmed back to —
+    #: the landing point — is ``context_target``, and when that is left at its
+    #: default the landing is half the usable budget (capped by this trigger),
+    #: so 70 condenses at 70% and lands at 50%: the hysteresis that stops a
+    #: long chat from re-summarising at every crossing. To pin the landing to
+    #: the trigger instead, set ``context_target`` to the same fraction.
+    auto_compact_percent: int = 0
     #: When the window fills up, ask the model to summarise the oldest part of
     #: the conversation before it is dropped. Off means the old part is dropped
     #: with a marker instead — cheaper, and the past is then simply gone.
     compaction: bool = True
+    #: Model that does the condensing call, as a catalog id (``provider/model``,
+    #: an alias, or ``default``) or a bare model name on the configured
+    #: endpoint. Empty — the default — summarises with the chat's own model:
+    #: the same one that has to live with the record, and the only one a
+    #: ``/model``-switched chat can always reach. Set a small cheap model here
+    #: to keep condensing off the conversation's bill. A name nothing resolves
+    #: to warns once and falls back to the chat's model rather than failing a
+    #: turn.
+    summary_model: str = ""
     #: Conversations held in memory at once. Each one is bounded by
     #: ``context_window``, so this is the ceiling on the process's memory use;
     #: an evicted chat replays itself from its transcript, so nothing is lost.
@@ -1810,6 +1837,12 @@ def validate(config: Config) -> list[str]:
             "llm.context_target must be a fraction in (0.0, 1.0] — the share of the "
             "usable budget (llm.context_window minus llm.context_headroom) the "
             "conversation tries to stay under"
+        )
+    if not 0 <= config.llm.auto_compact_percent <= 100:
+        problems.append(
+            "llm.auto_compact_percent must be 0 (off) or a percentage in 1-100 — the "
+            "share of the usable budget (llm.context_window minus llm.context_headroom) "
+            "at which the conversation is condensed. A bare number: 70, not 70%"
         )
     if config.tools.files.max_write_chars <= 0:
         problems.append("tools.files.max_write_chars must be a positive number of characters")

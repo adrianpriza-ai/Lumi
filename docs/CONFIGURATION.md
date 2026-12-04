@@ -170,6 +170,8 @@ History is budgeted in **tokens against the model's window**, not counted in mes
 context_window = 200000        # your model's real limit
 context_headroom = 16000       # kept free for the reply
 context_target = 1.0            # trim older turns to this share of the usable budget
+auto_compact_percent = 0       # condense at this percent of the usable budget; 0 = off
+summary_model = ""             # model that writes the condensed record; empty = the chat's own
 context_keep_recent = 12       # tail messages never condensed
 compaction = true              # summarise before dropping
 history_turns = 0              # replay as much as fits
@@ -188,12 +190,71 @@ restart inherits the thread instead of starting it over. `/context` shows the
 window, what is in use, and the record itself.
 
 `context_target` is a soft fill line, expressed as a fraction of the usable
-budget (`context_window - context_headroom`). The default `1.0` preserves the
-hard-budget behaviour. For example, `0.7` trims older turns back to 70% of the
-usable budget, leaving slack for the next turn and its tool output. The target
-cannot go below the system prompt, summary note, and protected recent tail; if
-those already need more space, Lumi keeps the reachable floor and logs a
-warning rather than pretending the target was met.
+budget (`context_window - context_headroom`). The default `1.0` means "no
+opinion of your own": with `auto_compact_percent` off the fill line stays on
+the hard budget, and with it on, the landing point defaults to half the usable
+budget — see the next section. An explicit `0.7` trims older turns back to 70%
+of the usable budget, leaving slack for the next turn and its tool output. The
+target cannot go below the system prompt, summary note, and protected recent
+tail; if those already need more space, Lumi keeps the reachable floor and logs
+a warning rather than pretending the target was met.
+
+### Auto-compact: condensing at a percentage
+
+`auto_compact_percent` is the same fill line spelled the way `/status` and
+`/context` report it: a percentage of the usable budget. `0` (the default) is
+off, and the conversation is condensed only when it reaches the hard budget.
+`70` condenses the oldest turns as soon as a chat reaches 70% of that budget,
+so the remaining third is there for the turn being answered — a big tool result
+or a late reply — instead of being spent first and reclaimed under pressure.
+
+```toml
+[llm]
+auto_compact_percent = 70
+```
+
+```bash
+# .env — same setting, and it wins over config.toml
+LUMI__LLM__AUTO_COMPACT_PERCENT=70
+```
+
+It is a bare number (`70`, not `70%`) and it is a **trigger**, not the landing
+point. Where the conversation is trimmed back to is `context_target`: with a
+`context_target` you set yourself, that value wins (capped by the trigger, and
+`100` is the hard budget, so no value can push a request past the provider's
+real limit). With `context_target` left at its default, the landing point is
+**half the usable budget, capped by the trigger** — so `auto_compact_percent = 70`
+condenses at 70% and trims back to 50%, which is the hysteresis that keeps a
+long chat from re-summarising at every crossing: the next trigger is a full
+20 points of budget away, not the very next turn. To pin the landing to the
+trigger instead, set `context_target` to the same fraction (say `0.7`).
+
+When condensing fires, the chat is told: one line summarising what was
+condensed and how much, ahead of that turn's reply. `/context` still shows the
+full picture.
+
+### The summariser model
+
+The condensing call runs on the chat's own model — the one that has to live
+with the record. `summary_model` overrides that: a catalog id
+(`provider/model`, an alias, or `default`) or a bare model name on the
+configured endpoint. Useful for putting condensing on a small cheap model on
+a busy endpoint, or on a model a `/model`-switched chat could not reach.
+
+```toml
+[llm]
+summary_model = "provider/haiku-class-model"
+```
+
+A name nothing resolves to warns and falls back to the chat's own model — a
+typo in a housekeeping setting must not fail a turn.
+
+Two consequences worth knowing. The first is cost: each condensing pass is one
+extra model call, so a lower percentage buys slack with more calls — 70 is a
+sensible ceiling for a long chat, 30 is a lot of summarising. The second is
+that with `compaction = false` the trigger has nothing to summarise with, and
+trims the oldest turns away verbatim instead; Lumi logs a warning saying so
+rather than quietly deleting history.
 
 Two invariants worth knowing: an assistant's tool calls always move with their
 tool results (half of either is a 400, not a shorter conversation), and the

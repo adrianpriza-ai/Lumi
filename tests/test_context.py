@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from lumi.chatlog import ChatLog, LogEntry
 from lumi.context import (
     ELIDED_FLAG,
@@ -620,6 +622,243 @@ def test_the_report_omits_the_target_line_by_default(config) -> None:
     conv = FakeConv([{"role": "system", "content": "s"}])
     body = "\n".join(window.report(conv).lines())
     assert "fill target" not in body
+
+
+# --------------------------------------------------------------------------- #
+# auto-compact (llm.auto_compact_percent)
+# --------------------------------------------------------------------------- #
+
+
+def test_auto_compact_is_off_by_default(config) -> None:
+    """0 is the default, and the fill line stays on the hard budget — exactly
+    the behaviour before the knob existed."""
+    window = make_window(config)
+    assert window.auto_compact_percent == 0
+    assert window.target == window.budget
+    assert "auto-compact" not in "\n".join(window.report(FakeConv([{"role": "user"}])).lines())
+
+
+def test_auto_compact_percent_sets_the_trigger(config) -> None:
+    """70 means the *trigger* sits at 70% of the *usable budget* (window -
+    headroom) — the same number /status reports as fill — and the landing
+    point defaults to half the budget, so the two are not the same line."""
+    window = make_window(config)  # window 4000, budget 3600
+    config.llm.auto_compact_percent = 70
+    assert window.trigger == int(3600 * 0.7)
+    assert window.target == window.budget // 2  # the default landing point
+    assert window.effective_budget == window.target
+    assert window.trigger > window.target
+
+
+def test_the_default_landing_is_capped_by_the_trigger(config) -> None:
+    """A conservative trigger cannot be landed below by the default: the
+    landing never sits above the trigger, and an explicit context_target
+    always wins."""
+    window = make_window(config)
+    config.llm.auto_compact_percent = 40
+    assert window.trigger == int(window.budget * 0.4)
+    assert window.target == window.trigger  # nothing below to land on by default
+
+    config.llm.context_target = 0.2
+    assert window.target == window.budget // 5  # the owner's landing is honoured
+
+
+def test_auto_compact_only_ever_lowers_the_line(config) -> None:
+    """It caps the target, never raises it — a percentage must not be able to
+    push trimming past the hard budget."""
+    window = make_window(config)
+    config.llm.context_target = 0.5  # already below 70%
+    config.llm.auto_compact_percent = 70
+    assert window.target == window.budget // 2  # the lower of the two wins
+    assert window.trigger == int(window.budget * 0.7)
+
+    config.llm.context_target = 0.8  # above the trigger: capped back to it
+    assert window.target == int(window.budget * 0.7)
+
+    config.llm.context_target = 1.0
+    config.llm.auto_compact_percent = 100  # 100% is the hard budget itself
+    assert window.trigger == window.budget
+
+
+@pytest.mark.parametrize("broken", (-5, 101, 1_000, "nonsense", None))
+def test_a_nonsense_auto_compact_percent_reads_as_off(config, broken) -> None:
+    """A typo falls back to the pre-knob behaviour rather than crushing or
+    exceeding the window, the same rule context_target follows."""
+    window = make_window(config)
+    config.llm.auto_compact_percent = broken
+    assert window.auto_compact_percent == 0
+    assert window.target == window.budget
+
+
+async def test_auto_compact_condenses_before_the_window_is_full(config) -> None:
+    """The point of the knob: the oldest turns are condensed while a third of
+    the budget is still free, so the turn being answered has room."""
+    window = make_window(config)  # window 4000, budget 3600, keep_recent 4
+    config.llm.auto_compact_percent = 50  # fill line 1800
+    window.llm = ScriptedLLM()
+
+    messages = [{"role": "system", "content": "s"}]
+    for i in range(10):
+        messages += [
+            {"role": "user", "content": f"question {i} " + "detail " * 60},
+            {"role": "assistant", "content": f"answer {i} " + "detail " * 60},
+        ]
+    conv = FakeConv(messages)
+
+    before = window.estimate(conv.messages)
+    # Over the auto-compact line but comfortably inside the hard budget, which
+    # is precisely the band the old behaviour left untouched.
+    assert window.target < before < window.budget
+
+    await window.prepare(conv)
+
+    assert conv.summarised > 0, "condensed at the trigger, not at the hard limit"
+    assert window.estimate(conv.messages) <= window.target
+    assert conv.messages[0]["content"] == "s", "the system prompt is never touched"
+
+
+def test_the_report_shows_the_auto_compact_trigger(config) -> None:
+    window = make_window(config)
+    config.llm.auto_compact_percent = 70
+    body = "\n".join(window.report(FakeConv([{"role": "system", "content": "s"}])).lines())
+    assert "auto-compact" in body
+    assert "70% of the usable budget" in body
+
+
+def test_auto_compact_without_compaction_warns(config, caplog) -> None:
+    """Legal, but the trigger then drops turns verbatim instead of summarising
+    them — worth saying out loud rather than discovering in the transcript."""
+    config.llm.auto_compact_percent = 70
+    config.llm.compaction = False
+    with caplog.at_level("WARNING"):
+        make_window(config)
+    assert any(
+        "auto_compact_percent" in r.message and "compaction" in r.message for r in caplog.records
+    )
+
+
+def test_memory_share_follows_the_auto_compact_target(config) -> None:
+    """The memory cap is derived from the fill line, so a trigger that lowers
+    it lowers the cap too — one number, not two that disagree."""
+    window = make_window(config)
+    config.llm.auto_compact_percent = 50
+    assert window.memory_limit() == window.chars_for(window.target // 8)
+
+
+def _filler(pairs: int) -> list[dict]:
+    """A system prompt plus *pairs* of turns, each a few hundred tokens."""
+    messages = [{"role": "system", "content": "s"}]
+    for i in range(pairs):
+        messages += [
+            {"role": "user", "content": f"question {i} " + "detail " * 60},
+            {"role": "assistant", "content": f"answer {i} " + "detail " * 60},
+        ]
+    return messages
+
+
+async def test_the_hysteresis_band_leaves_the_conversation_alone(config) -> None:
+    """Between the landing point and the trigger nothing is trimmed. That gap
+    is the whole point of the pair: a chat sitting at 60% of the budget with a
+    70% trigger is not re-condensed on every turn."""
+    window = make_window(config)  # window 4000, budget 3600
+    config.llm.auto_compact_percent = 70  # trigger 2520, landing 1800
+    window.llm = ScriptedLLM()
+
+    messages = _filler(8)
+    conv = FakeConv(messages)
+    assert window.target < window.estimate(conv.messages) < window.trigger
+
+    await window.prepare(conv)
+
+    assert conv.summarised == 0
+    assert not conv.summary
+    assert conv.messages == messages, "the hysteresis band moved nothing"
+
+
+async def test_condensing_lands_at_the_landing_point_not_the_trigger(config) -> None:
+    """Over the trigger, the conversation is trimmed back to the landing point
+    — half the budget by default — so the next crossing is a full span away."""
+    window = make_window(config)
+    config.llm.auto_compact_percent = 70
+    window.llm = ScriptedLLM()
+
+    conv = FakeConv(_filler(11))
+    assert window.estimate(conv.messages) > window.trigger
+
+    await window.prepare(conv)
+
+    assert conv.summarised > 0
+    assert window.estimate(conv.messages) <= window.target
+    # And a follow-up turn inside the band does not condense again.
+    again = conv.summarised
+    await window.prepare(conv)
+    assert conv.summarised == again
+
+
+def test_the_compaction_note_reports_only_this_turns_delta(config) -> None:
+    window = make_window(config)
+    conv = FakeConv()
+    assert window.compaction_note(conv, (0, 0)) == ""
+    conv.summarised, conv.dropped = 14, 2
+    note = window.compaction_note(conv, (0, 0))
+    assert "14 earlier message(s)" in note
+    assert "2 dropped" in note
+    assert window.compaction_note(conv, (14, 2)) == "", "already-reported work is not re-reported"
+
+
+def test_the_report_shows_the_landing_point(config) -> None:
+    window = make_window(config)
+    config.llm.auto_compact_percent = 70
+    body = "\n".join(window.report(FakeConv([{"role": "system", "content": "s"}])).lines())
+    assert "trims back to the fill target (50%)" in body
+
+
+def test_the_report_handles_zero_budget_with_auto_compact() -> None:
+    from lumi.context import ContextReport
+
+    lines = ContextReport(auto_compact=70, target=100, trigger=200, budget=0).lines()
+    assert any("auto-compact:" in line for line in lines)
+
+
+# --------------------------------------------------------------------------- #
+# the summariser model (llm.summary_model)
+# --------------------------------------------------------------------------- #
+
+
+async def test_the_summary_model_override_takes_the_condensing_call(config) -> None:
+    """An explicit summariser wins over every other client: the whole point
+    of the setting is to move condensing off the conversation's model."""
+    default_llm = ScriptedLLM(record="from the default")
+    summariser = ScriptedLLM(record="from the summariser")
+    window = make_window(config, llm=default_llm)
+    window.summary_llm = summariser
+    config.llm.auto_compact_percent = 50
+
+    await window.prepare(FakeConv(_filler(10)))
+
+    assert any(
+        "condensing the earlier part" in str(call[0].get("content", ""))
+        for call in summariser.calls
+    )
+    assert all(
+        "condensing the earlier part" not in str(call[0].get("content", ""))
+        for call in default_llm.calls
+    )
+
+
+async def test_a_switched_chat_still_summarises_with_its_own_model(config) -> None:
+    """Without an override the pre-override rule stands: the chat's own model
+    condenses, because it is the one that has to live with the record."""
+    switched = ScriptedLLM(record="from the chat's model")
+    window = make_window(config, llm=ScriptedLLM(record="unused"))
+    window.client_of = lambda conv: switched
+    config.llm.auto_compact_percent = 50
+
+    await window.prepare(FakeConv(_filler(10)))
+
+    assert any(
+        "condensing the earlier part" in str(call[0].get("content", "")) for call in switched.calls
+    )
 
 
 # --------------------------------------------------------------------------- #

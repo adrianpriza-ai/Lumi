@@ -1162,6 +1162,58 @@ async def test_a_long_conversation_is_condensed_not_forgotten(config) -> None:
     assert any(t.role == "summary" for t in History(config.history_dir).tail(CHAT))
 
 
+async def test_a_condensing_turn_tells_the_chat(config) -> None:
+    """Compaction is not a private event: the turn that condensed the
+    conversation carries a line saying so, like every other frontend does."""
+    config.llm.context_window = 5_200
+    config.llm.context_headroom = 400
+    config.llm.context_keep_recent = 4
+    config.llm.max_tool_iterations = 1
+
+    agent = make_agent(config, [], llm=CondensingLLM("answer"))
+    result = None
+    for i in range(8):
+        result = await agent.handle(CHAT, f"question {i} " + "detail " * 300)
+
+    assert agent.llm.condensed > 0
+    assert result is not None
+    assert "condensed" in result.notice
+    assert "summarised" in result.notice
+    assert agent.conversation(CHAT).summarised > 0
+
+
+async def test_a_quiet_turn_carries_no_notice(config) -> None:
+    """A turn that condensed nothing says nothing — the notice exists for the
+    moment the verbatim past stops existing, not for routine turns."""
+    agent = make_agent(config, [make_reply("hello")])
+    result = await agent.handle(CHAT, "hi")
+    assert result.notice == ""
+
+
+def test_the_summary_client_is_none_without_a_setting(config) -> None:
+    agent = make_agent(config, [])
+    assert agent.summary_client() is None
+
+
+def test_an_off_catalog_summary_model_builds_on_the_configured_endpoint(config) -> None:
+    config.llm.summary_model = "cheap-summariser"
+    agent = make_agent(config, [])
+    client = agent.summary_client()
+    assert client is not None
+    assert client.config.model == "cheap-summariser"
+
+
+@pytest.mark.parametrize("bad_id", ("provider/typo", "default"))
+def test_an_unresolvable_catalog_summary_model_falls_back_with_a_warning(
+    config, caplog, bad_id: str
+) -> None:
+    config.llm.summary_model = bad_id
+    with caplog.at_level("WARNING"):
+        agent = make_agent(config, [])
+    assert agent.summary_client() is None
+    assert "did not resolve in the model catalog" in caplog.text
+
+
 async def test_the_window_is_not_managed_by_message_count(config) -> None:
     """Fifty short messages must not be trimmed: there was room for all of them."""
     config.llm.max_tool_iterations = 1

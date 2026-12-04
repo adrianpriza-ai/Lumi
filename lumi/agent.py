@@ -28,7 +28,7 @@ import os
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -421,6 +421,11 @@ class TurnResult:
     #: the turn-tail flush instead of vanishing. With a working live channel
     #: they go out the moment the model sends them and this stays empty.
     messages: list[str] = field(default_factory=list)
+    #: One line about what condensing did to the conversation this turn, when
+    #: it did anything a chat should hear about (see
+    #: :meth:`lumi.context.ContextWindow.compaction_note`). The presentation
+    #: layer shows it; the transcript already carries the record itself.
+    notice: str = ""
     #: Whether :attr:`text` was already delivered live through
     #: :class:`TurnHooks.on_delta`. A frontend that streamed the answer must
     #: not render ``text`` a second time from this result — the protocol says
@@ -517,8 +522,14 @@ class Agent:
         #: The flag separates "not tried yet" from "tried, no route".
         self._vision_route: LLMClient | None = None
         self._vision_route_checked = False
+        self._summary_client: LLMClient | None = None
+        self._summary_client_resolved = False
         self.context = ContextWindow(
-            config, llm=self.llm, history=history, client_of=self._client_of
+            config,
+            llm=self.llm,
+            history=history,
+            client_of=self._client_of,
+            summary_llm=self.summary_client(),
         )
         self._conversations: dict[int | str, Conversation] = {}
         self._max_conversations = max(1, int(config.llm.max_conversations or MAX_CONVERSATIONS))
@@ -660,6 +671,51 @@ class Agent:
         has to be the one condensing its history.
         """
         return getattr(conv, "llm_client", None)
+
+    def summary_client(self) -> LLMClient | None:
+        """The client ``llm.summary_model`` names, built once, or None.
+
+        A catalog id (``provider/model``, an alias, ``default``) builds from
+        the catalog like a ``/model`` switch does; anything else is a bare
+        model name on the configured endpoint. Nothing resolving warns once
+        and returns None — the condensing call then falls back to the chat's
+        own model, which is strictly better than failing the turn over a
+        typo in a housekeeping setting.
+        """
+        if self._summary_client_resolved:
+            return self._summary_client
+        self._summary_client_resolved = True
+        name = (self.config.llm.summary_model or "").strip()
+        if not name:
+            return None
+        try:
+            model = self.model_catalog.resolve(name)
+        except CatalogError:
+            model = None
+        if model is None:
+            if "/" in name or name.lower() == "default":
+                log.warning(
+                    "llm.summary_model %r did not resolve in the model catalog; the chat's "
+                    "own model will do the condensing",
+                    name,
+                )
+                return None
+            log.info(
+                "llm.summary_model %r is not in the model catalog; using it as a model "
+                "name on the configured endpoint",
+                name,
+            )
+            self._summary_client = OpenAICompatClient(replace(self.config.llm, model=name))
+        elif model.kind != "chat":
+            log.warning(
+                "llm.summary_model %r is a %s model, not a chat model; the chat's own "
+                "model will do the condensing",
+                name,
+                model.kind,
+            )
+        else:
+            self._summary_client = self.model_catalog.build_client(model, self.config.llm)
+        return self._summary_client
 
     def _base_model(self) -> ModelInfo | None:
         """The catalog model a chat runs on before any ``/model`` switch.
@@ -1080,9 +1136,11 @@ class Agent:
         what was condensed is written while the turns it covers are still in
         front of us.
         """
+        condensed = (conv.summarised, conv.dropped)
         await self.context.prepare(conv)
         result = await self._turn(conv, ctx, tools_used, hooks)
         await self.context.prepare(conv)
+        result.notice = self.context.compaction_note(conv, condensed)
         return result
 
     async def _turn(
