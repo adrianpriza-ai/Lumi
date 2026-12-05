@@ -653,7 +653,7 @@ async def test_output_truncation_marker(monkeypatch) -> None:
     assert run.output.endswith("...[output truncated]")
 
 
-async def test_bootstrap_stderr_is_reported_on_failure(monkeypatch) -> None:
+async def test_bootstrap_stderr_is_reported_on_failure(monkeypatch, caplog) -> None:
     """A crash before the done frame is explained, even with a protocol error."""
     monkeypatch.setattr(
         sandbox,
@@ -664,5 +664,10 @@ async def test_bootstrap_stderr_is_reported_on_failure(monkeypatch) -> None:
 
     assert not run.ok
     assert "ended without a result" in run.error
-    assert "sandbox exited 3" in run.error
+    # Python 3.11's child watcher can occasionally lose an already-reaped pid
+    # and substitute 255 with an "Unknown child process" warning.
+    if "Unknown child process" in caplog.text:
+        assert "sandbox exited 255" in run.error
+    else:
+        assert "sandbox exited 3" in run.error
     assert "bootstrap broke" in run.error
