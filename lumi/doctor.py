@@ -13,7 +13,7 @@ import sys
 from dataclasses import dataclass
 
 from . import __version__
-from .config import Config
+from .config import IMAGEGEN_DEFAULT_MODEL, Config
 from .paths import relative_to_root, ui_binary, user_config_dir
 from .tools import safety
 from .tools.registry import ToolRegistry
@@ -316,6 +316,18 @@ def run_checks(config: Config, registry: ToolRegistry | None = None) -> list[Che
         checks.append(Check("image_gen", FAIL, problem))
     elif problem := img_cfg.model_problem():
         checks.append(Check("image_gen", WARN, f"{problem}; the image_gen tool is unavailable"))
+    elif not img_cfg.model.strip():
+        # The same gate ImageGenTool.available() applies: model_of() falls back
+        # to OpenAI's default, so model_problem() is happy while the tool is
+        # still off — doctor must not call that healthy.
+        checks.append(
+            Check(
+                "image_gen",
+                WARN,
+                f'tools.image_gen.model is not set (e.g. model = "{IMAGEGEN_DEFAULT_MODEL}"); '
+                "the image_gen tool is unavailable",
+            )
+        )
     elif img_cfg.api_key():
         checks.append(
             Check(

@@ -10,12 +10,12 @@ OpenAI Images API; any compatible service works by pointing
 
     curl https://api.openai.com/v1/images/generations \\
       -H "Authorization: Bearer $OPENAI_API_KEY" \\
-      -d '{"model": "gpt-image-1", "prompt": "a red cube", "n": 1}'
+      -d '{"model": "gpt-image-2", "prompt": "a red cube", "n": 1}'
 
-A provider answers with ``data[0].b64_json`` (OpenAI's gpt-image-1, and most
-compatible servers) or ``data[0].url`` (dall-e-3's default) — both are
-accepted here, so switching model or endpoint is a config edit, not a tool
-change.
+A provider answers with ``data[0].b64_json`` (the GPT image models, and most
+compatible servers) or ``data[0].url`` (the retired dall-e models' default) —
+both are accepted here, so switching model or endpoint is a config edit, not
+a tool change.
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ from ..util.log import get_logger
 from ..util.net import validate_fetch_url
 from ..util.text import format_error, truncate
 from .base import LLMError
+from .keypool import KEY_STATUSES
 
 log = get_logger(__name__)
 
@@ -40,6 +41,16 @@ ERROR_BODY_CHARS = 400
 #: Ceiling on a downloaded image (URL responses). The artifact layer has its
 #: own cap; this one stops the download itself from pulling something huge.
 MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
+
+
+def _key_failure(status: int) -> bool:
+    """Whether *status* means "try the next key" rather than "fix the prompt".
+
+    The same rule chat's key pool applies: :data:`~lumi.llm.keypool.KEY_STATUSES`
+    is this key's problem, a 5xx may be the host's, and anything else — a 400 on
+    the prompt, a retired model — fails at once because every key answers alike.
+    """
+    return status in KEY_STATUSES or status >= 500
 
 
 class ImageGenClient:
@@ -77,17 +88,16 @@ class ImageGenClient:
         except ImportError as exc:  # pragma: no cover - openai always pulls httpx in
             raise LLMError("the httpx package is not installed") from exc
 
-        key = self.config.api_key()
+        keys = self.config.api_keys()
         # A key is mandatory only where the config says the endpoint cannot
         # work without one (the hosted API). A keyless custom endpoint is a
         # real configuration — a LAN server, a local queue — so no header
         # rather than a refusal; if that endpoint does want auth, its own 401
         # names the problem better than a guess here.
-        if not key and self.config.needs_key():
+        if not keys and self.config.needs_key():
             raise LLMError(
                 f"{self.config.api_key_env} is not set — the image endpoint needs it in .env."
             )
-        headers = {"Authorization": f"Bearer {key}"} if key else {}
 
         payload: dict[str, Any] = {
             "model": self.config.model_of(),
@@ -97,20 +107,33 @@ class ImageGenClient:
         if size := size.strip() or self.config.size.strip():
             payload["size"] = size
 
-        try:
-            async with httpx.AsyncClient(
-                timeout=self.config.timeout_seconds,
-                headers=headers,
-            ) as http:
-                response = await http.post(self.endpoint, json=payload)
-        except httpx.HTTPError as exc:
-            raise LLMError(f"could not reach {self.endpoint}: {format_error(exc)}") from exc
+        # A comma-separated ``api_key_env`` is a rotation pool everywhere else
+        # in Lumi, so it is walked here too: one revoked key must not turn
+        # every generation into a 401 while chat, which rotates, keeps working.
+        attempts: list[str | None] = list(keys) or [None]
+        for index, key in enumerate(attempts):
+            try:
+                response = await self._post(httpx, key, payload)
+            except httpx.HTTPError as exc:
+                raise LLMError(f"could not reach {self.endpoint}: {format_error(exc)}") from exc
+            if index + 1 == len(attempts) or not _key_failure(response.status_code):
+                break
+            log.warning(
+                "%s: key %d/%d failed (HTTP %d); trying the next",
+                self.endpoint,
+                index + 1,
+                len(attempts),
+                response.status_code,
+            )
 
         if response.status_code >= 400:
-            raise LLMError(
+            detail = (
                 f"{self.endpoint} returned HTTP {response.status_code}: "
                 f"{truncate(response.text, ERROR_BODY_CHARS)}"
             )
+            if response.status_code in (401, 403):
+                detail = f"{detail}\n{self._auth_hint(keys)}"
+            raise LLMError(detail)
 
         try:
             data = response.json()
@@ -129,6 +152,34 @@ class ImageGenClient:
             f"{self.endpoint} returned an image with neither b64_json nor url: "
             f"{truncate(str(first), ERROR_BODY_CHARS)}"
         )
+
+    async def _post(self, httpx: Any, key: str | None, payload: dict[str, Any]) -> Any:
+        """One POST with one key — or with no header at all, keyless."""
+        headers = {"Authorization": f"Bearer {key}"} if key else {}
+        async with httpx.AsyncClient(
+            timeout=self.config.timeout_seconds,
+            headers=headers,
+        ) as http:
+            return await http.post(self.endpoint, json=payload)
+
+    def _auth_hint(self, keys: list[str]) -> str:
+        """The line that turns a bare 401 into something the owner can fix.
+
+        A custom ``base_url`` is called keyless by default, so the likeliest
+        cause of a 401 on a provider that does want a key is that no
+        ``Authorization`` header left the process at all — say that, and name
+        the knob, instead of echoing the provider's own words.
+        """
+        env = self.config.api_key_env
+        if not keys:
+            return (
+                "No Authorization header was sent: a custom base_url is called "
+                f"keyless until tools.image_gen.api_key_env names its key — it names "
+                f'{env!r} now. Set it, e.g. api_key_env = "SENSENOVA_API_KEY", or in '
+                ".env LUMI__TOOLS__IMAGE_GEN__API_KEY_ENV=SENSENOVA_API_KEY."
+            )
+        who = f"all {len(keys)} keys in {env}" if len(keys) > 1 else f"the key in {env}"
+        return f"The endpoint rejected {who}: revoked, issued for another host, or out of credit."
 
     async def _download(self, url: str) -> tuple[str, bytes]:
         """Fetch an image the provider hosted at a URL instead of inlining.

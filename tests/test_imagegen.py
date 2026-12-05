@@ -53,16 +53,16 @@ def key(monkeypatch: pytest.MonkeyPatch) -> None:
 
 #: The OpenAI endpoint with its model named — the minimal working config,
 #: which availability requires (an unset model keeps the tool off).
-OPENAI_TOML = '[tools.image_gen]\nmodel = "gpt-image-1"\n'
+OPENAI_TOML = '[tools.image_gen]\nmodel = "gpt-image-2"\n'
 
 
 def test_an_unset_model_keeps_the_tool_off(key: None, tmp_path: Path) -> None:
-    """model_of() would quietly fall back to gpt-image-1 on OpenAI; the
+    """model_of() would quietly fall back to OpenAI's default; the
     availability gate reads the raw field instead, so an unconfigured tool
     says what is missing rather than posing as configured."""
     assert make_tool(tmp_path).available() == (
         False,
-        'tools.image_gen.model is not set (e.g. model = "gpt-image-1")',
+        'tools.image_gen.model is not set (e.g. model = "gpt-image-2")',
     )
 
 
@@ -187,9 +187,9 @@ async def test_size_reaches_the_client(key: None, tmp_path: Path) -> None:
     stub = StubClient(("image/png", base64.b64decode(PNG_1PX)))
     tool._api = stub
 
-    await tool.invoke({"prompt": "wide", "size": "1792x1024"}, ToolContext())
+    await tool.invoke({"prompt": "wide", "size": "1536x1024"}, ToolContext())
 
-    assert stub.calls == [("wide", "1792x1024")]
+    assert stub.calls == [("wide", "1536x1024")]
 
 
 async def test_http_error_becomes_tool_error(key: None, tmp_path: Path) -> None:
@@ -241,8 +241,8 @@ def test_a_custom_endpoint_without_a_model_is_unavailable(
 
 
 def test_the_model_default_belongs_to_openai() -> None:
-    assert ImageGenConfig().model_of() == "gpt-image-1"
-    assert ImageGenConfig(base_url="https://api.openai.com/v1/").model_of() == "gpt-image-1"
+    assert ImageGenConfig().model_of() == "gpt-image-2"
+    assert ImageGenConfig(base_url="https://api.openai.com/v1/").model_of() == "gpt-image-2"
     custom = ImageGenConfig(base_url="https://img.example/v1")
     assert custom.model_of() == ""
     assert custom.model_problem() == custom.config_problem()
@@ -287,3 +287,143 @@ def test_registry_respects_enabled_list(key: None, tmp_path: Path) -> None:
     )
     registry = build_registry(load_config(tmp_path), memory=None)  # type: ignore[arg-type]
     assert registry.names() == ["image_gen"]
+
+
+def fake_http(monkeypatch: pytest.MonkeyPatch, *statuses: int) -> list[dict]:
+    """Patch ``httpx.AsyncClient`` with a recorder; returns each request.
+
+    Statuses are answered in order, the last one repeating. Every request
+    records the URL, headers and JSON body it was given, so a test can assert
+    which key was sent to which host.
+    """
+    import httpx
+
+    remaining = list(statuses)
+    seen: list[dict] = []
+    ok_body = '{"data": [{"b64_json": "' + PNG_1PX + '"}]}'
+
+    class FakeResponse:
+        def __init__(self, status: int) -> None:
+            self.status_code = status
+            self.text = (
+                '{"error": {"message": "Authorization Not Found"}}' if status >= 400 else ok_body
+            )
+
+        def json(self) -> dict:
+            return {"data": [{"b64_json": PNG_1PX}]} if self.status_code < 400 else {}
+
+    class FakeAsyncClient:
+        def __init__(self, **kwargs) -> None:
+            self.headers = kwargs.get("headers") or {}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, *, json):
+            status = remaining.pop(0) if remaining else 200
+            seen.append({"url": url, "headers": self.headers, "body": json})
+            return FakeResponse(status)
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    return seen
+
+
+SENSENOVA_TOML = (
+    '[tools.image_gen]\nbase_url = "https://token.sensenova.cn/v1"\nmodel = "sensenova-u1.5-lite"\n'
+)
+
+
+async def test_a_custom_endpoints_key_comes_from_the_named_variable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """SenseNova keeps its key in SENSENOVA_API_KEY, not OPENAI_API_KEY."""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("SENSENOVA_API_KEY", "sk-sensenova")
+    seen = fake_http(monkeypatch)
+    tool = make_tool(tmp_path, toml=SENSENOVA_TOML + 'api_key_env = "SENSENOVA_API_KEY"\n')
+    tool._api = ImageGenClient(tool._settings)
+
+    result = await tool.invoke({"prompt": "a red cube"}, ToolContext())
+
+    assert result.ok
+    (request,) = seen
+    assert request["url"] == "https://token.sensenova.cn/v1/images/generations"
+    assert request["headers"]["Authorization"] == "Bearer sk-sensenova"
+
+
+async def test_a_keyless_401_says_no_header_was_sent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The provider's "Authorization Not Found" is about a missing header: say
+    so and name the knob, instead of leaving the owner to guess at the key."""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("SENSENOVA_API_KEY", raising=False)
+    fake_http(monkeypatch, 401)
+    tool = make_tool(tmp_path, toml=SENSENOVA_TOML)
+    tool._api = ImageGenClient(tool._settings)
+
+    with pytest.raises(ToolError) as failure:
+        await tool.invoke({"prompt": "x"}, ToolContext())
+
+    message = str(failure.value)
+    assert "HTTP 401" in message
+    assert "No Authorization header was sent" in message
+    assert "api_key_env" in message and "SENSENOVA_API_KEY" in message
+    # The owner configures through .env, so the line to add is spelled out.
+    assert "LUMI__TOOLS__IMAGE_GEN__API_KEY_ENV=SENSENOVA_API_KEY" in message
+
+
+async def test_a_rejected_key_falls_through_to_the_next(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A dead first key must not kill every generation while chat rotates."""
+    monkeypatch.setenv("SENSENOVA_API_KEY", "sk-dead, sk-live")
+    seen = fake_http(monkeypatch, 401)
+    tool = make_tool(tmp_path, toml=SENSENOVA_TOML + 'api_key_env = "SENSENOVA_API_KEY"\n')
+    tool._api = ImageGenClient(tool._settings)
+
+    result = await tool.invoke({"prompt": "a red cube"}, ToolContext())
+
+    assert result.ok
+    assert [request["headers"]["Authorization"] for request in seen] == [
+        "Bearer sk-dead",
+        "Bearer sk-live",
+    ]
+
+
+async def test_a_single_rejected_key_is_named_in_the_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """One key that is refused says which variable holds it — "the key",
+    not a count — so the owner knows what to replace."""
+    monkeypatch.setenv("SENSENOVA_API_KEY", "sk-dead")
+    seen = fake_http(monkeypatch, 401)
+    tool = make_tool(tmp_path, toml=SENSENOVA_TOML + 'api_key_env = "SENSENOVA_API_KEY"\n')
+    tool._api = ImageGenClient(tool._settings)
+
+    with pytest.raises(ToolError) as failure:
+        await tool.invoke({"prompt": "x"}, ToolContext())
+
+    assert len(seen) == 1
+    message = str(failure.value)
+    assert "The endpoint rejected the key in SENSENOVA_API_KEY" in message
+    assert "revoked" in message
+    assert "No Authorization header was sent" not in message
+
+
+async def test_every_rejected_key_is_named_in_the_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("SENSENOVA_API_KEY", "sk-a, sk-b")
+    seen = fake_http(monkeypatch, 401, 403)
+    tool = make_tool(tmp_path, toml=SENSENOVA_TOML + 'api_key_env = "SENSENOVA_API_KEY"\n')
+    tool._api = ImageGenClient(tool._settings)
+
+    with pytest.raises(ToolError) as failure:
+        await tool.invoke({"prompt": "x"}, ToolContext())
+
+    assert len(seen) == 2
+    assert "all 2 keys in SENSENOVA_API_KEY" in str(failure.value)

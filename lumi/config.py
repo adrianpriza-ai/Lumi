@@ -710,7 +710,9 @@ class OCRConfig:
 #: ``base_url`` is the whole configuration: empty means OpenAI, anything else
 #: is that host's endpoint. There is no provider preset to choose.
 IMAGEGEN_DEFAULT_BASE_URL = "https://api.openai.com/v1"
-IMAGEGEN_DEFAULT_MODEL = "gpt-image-1"
+#: OpenAI's general-purpose image model. It has to be a live id: ``gpt-image-1``
+#: was shut down on 2026-10-23, and naming a retired model fails every call.
+IMAGEGEN_DEFAULT_MODEL = "gpt-image-2"
 
 
 @dataclass(slots=True)
@@ -721,7 +723,7 @@ class ImageGenConfig:
 
         [tools.image_gen]
         base_url = "https://api.openai.com/v1"   # empty = this default
-        model = "gpt-image-1"
+        model = "gpt-image-2"
         api_key_env = "OPENAI_API_KEY"
         # size = "1024x1024"
 
@@ -742,7 +744,8 @@ class ImageGenConfig:
     #: a quiet fallback would make the tool look configured when it is not.
     model: str = ""
     #: Env var holding the image API key. Comma-separated values are accepted
-    #: by :meth:`api_key` like everywhere else; the first is used.
+    #: by :meth:`api_keys` like everywhere else; the first is the primary and
+    #: the rest are walked when a key is rejected.
     api_key_env: str = "OPENAI_API_KEY"
     #: Default image size sent with every request, e.g. ``"1024x1024"``.
     #: Empty or ``"auto"`` lets the provider pick.
@@ -753,9 +756,18 @@ class ImageGenConfig:
     #: is generous. A timeout here kills the request, not the bot.
     timeout_seconds: float = 300.0
 
+    def api_keys(self) -> list[str]:
+        """Every key in ``api_key_env``, in the order they were written.
+
+        A comma-separated list is a rotation pool like everywhere else in Lumi,
+        so a revoked first key does not fail every generation while chat, which
+        already rotates, keeps answering.
+        """
+        return parse_env_var(self.api_key_env)
+
     def api_key(self) -> str | None:
-        """The image API key, or None when the variable is unset or empty."""
-        keys = parse_env_var(self.api_key_env)
+        """The primary image API key, or None when the variable is unset."""
+        keys = self.api_keys()
         return keys[0] if keys else None
 
     def base_url_of(self) -> str:

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from ..artifacts import ArtifactStore
-from ..config import Config
+from ..config import IMAGEGEN_DEFAULT_MODEL, Config
 from ..llm.base import LLMError
 from ..llm.image_api import ImageGenClient
 from ..paths import is_within, relative_to_root
@@ -77,9 +77,11 @@ class ImageGenTool(Tool):
                 "type": "string",
                 "description": (
                     'Image size as "WIDTHxHEIGHT", e.g. "1024x1024" or '
-                    '"1792x1024". Empty = the configured default '
-                    "(tools.image_gen.size). Providers reject sizes they "
-                    "do not know; their exact words come back if so."
+                    '"1536x1024". Empty = the configured default '
+                    "(tools.image_gen.size). Current image models take the "
+                    "standard sizes; newer ones also take any WIDTHxHEIGHT "
+                    "with both sides divisible by 16. Providers reject sizes "
+                    "they do not know; their exact words come back if so."
                 ),
             },
         },
@@ -120,10 +122,13 @@ class ImageGenTool(Tool):
         if problem := self._settings.config_problem():
             return False, problem
         # Read the raw field, not model_of(): that one quietly falls back to
-        # gpt-image-1 on OpenAI's endpoint, which is how an "unset" model
-        # would look active to the owner. No model named, no tool.
+        # the default model on OpenAI's endpoint, which is how an "unset"
+        # model would look active to the owner. No model named, no tool.
         if not self._settings.model.strip():
-            return False, 'tools.image_gen.model is not set (e.g. model = "gpt-image-1")'
+            return (
+                False,
+                f'tools.image_gen.model is not set (e.g. model = "{IMAGEGEN_DEFAULT_MODEL}")',
+            )
         # The hosted API bills per call, so it needs a key; a custom endpoint
         # may be self-hosted and keyless, and that is a usable configuration.
         if self._settings.needs_key() and not self._settings.api_key():

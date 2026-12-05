@@ -1242,7 +1242,7 @@ async def test_status_names_off_tools_with_the_reason(config, monkeypatch) -> No
     image_gen hides from the model (OpenAI hosted needs one) but stays
     registered — so /status is where the reason shows.
     """
-    config.tools.image_gen.model = "gpt-image-1"
+    config.tools.image_gen.model = "gpt-image-2"
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     bot, _ = await send(config, [], "/status")
     body = texts(bot)
@@ -3450,6 +3450,20 @@ def test_step_labels_carry_the_budget_and_what_was_sent() -> None:
     assert step_label("tool", "send") == "✉️ Send"
     # Another tool whose name merely *starts* with send is not mislabelled.
     assert step_label("tool", "sendmail") == "🔧 sendmail"
+
+
+def test_a_files_step_says_the_action_and_the_file() -> None:
+    """A bare "📁 Files" line said nothing about what happened; the feed reads
+    the action and the path it touched, and falls back when either is missing."""
+    from lumi.bot import step_label
+
+    assert step_label("tool", "files.write workspace/notes.md") == "📝 Write workspace/notes.md"
+    assert step_label("tool", "files.edit lumi/bot.py") == "✏️ Edit lumi/bot.py"
+    assert step_label("tool", "files.upload out/report.pdf +2") == "📤 Upload out/report.pdf +2"
+    assert step_label("tool", "files.write") == "📝 Write"
+    # The plain name still reads as before, and an unknown action is not eaten.
+    assert step_label("tool", "files") == "📁 Files"
+    assert step_label("tool", "files.archive x") == "🔧 files.archive x"
 
 
 async def test_the_step_message_offers_only_the_cancel_button(config) -> None:

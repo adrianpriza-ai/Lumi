@@ -280,9 +280,11 @@ api_key_env = "MISTRAL_API_KEY"
 # compatible host) is called keyless.
 enabled = true
 # Empty = https://api.openai.com/v1. Any endpoint serving the wire format.
-# Required. Name the model id your endpoint serves; no image model id is
-# portable between services, so with this unset the tool stays off.
-model = ""
+# Required, so with this unset the tool stays off. OpenAI's model is named
+# here, so OPENAI_API_KEY alone is enough to generate; keep it on a live id
+# (gpt-image-1 was retired in October 2026). For any other endpoint, name the
+# model id that host serves.
+model = "gpt-image-2"
 api_key_env = "OPENAI_API_KEY"
 # Default image size, WIDTHxHEIGHT. Empty or "auto" = provider default.
 size = "1024x1024"

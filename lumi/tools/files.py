@@ -258,6 +258,48 @@ it validates the path, caps the size, and shows a diff before it overwrites.
             return False, "disabled in config (tools.files.enabled = false)"
         return True, ""
 
+    #: Which argument names a step's subject in the live feed, per action.
+    #: The map doubles as the known actions, so one it does not list falls back
+    #: to the bare tool name.
+    STEP_SUBJECTS = {
+        "read": "path",
+        "write": "path",
+        "append": "path",
+        "edit": "path",
+        "list": "path",
+        "stat": "path",
+        "search": "pattern",
+        "upload": "paths",
+    }
+
+    def step_detail(self, arguments: dict[str, Any]) -> str:
+        """``files.write notes.md``: the feed says what the step touches.
+
+        A bare tool name made every call the same "Files" line, so a read, a
+        whole-file write and a one-line edit were indistinguishable while the
+        turn ran. The action and its subject (path, search pattern, or the
+        first of an upload batch) go in the detail, which the chat renders as
+        ``📝 Write notes.md``.
+        """
+        action = str(arguments.get("action") or "").strip().lower()
+        if action not in self.STEP_SUBJECTS:
+            return self.name
+        if action == "upload":
+            # A batch names its first file and how many follow it.
+            raw = arguments.get("paths") or arguments.get("path")
+            names = raw if isinstance(raw, list) else [raw]
+            names = [str(name).strip() for name in names if str(name or "").strip()]
+            subject = names[0] if names else ""
+            if len(names) > 1:
+                subject += f" +{len(names) - 1}"
+        else:
+            subject = str(arguments.get(self.STEP_SUBJECTS[action]) or "").strip()
+        # One line whatever the model passed: a newline in a path would break
+        # the feed's one-step-per-line layout.
+        subject = " ".join(subject.split())
+        detail = f"{self.name}.{action}"
+        return f"{detail} {truncate(subject, 48, marker='…')}" if subject else detail
+
     # -- path resolution --------------------------------------------------- #
 
     def _resolve(

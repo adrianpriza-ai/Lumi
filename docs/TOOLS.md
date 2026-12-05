@@ -26,13 +26,16 @@ Three small read-only tools, separate from `files` because their job is only to
 write/edit/upload tool.
 
 - `read_file` reads a window of lines (1-based `offset`, `limit`) and numbers
-  them. One call is capped at ~30k tokens; an oversized read is **refused with
-  the remedy** — "use offset and limit" — rather than silently truncated,
-  because a cut-off read looks like the whole truth to the model that asked.
-  The result reports the total line count and the next `offset` to continue from.
-  A *single* line longer than the cap is a dead end for `offset`/`limit` — no
-  window can include it — so the refusal names the line and points at
-  `run_shell` for that one line.
+  them. One call is capped at ~30k tokens (~120k characters), and an oversized
+  read is **refused**, never silently truncated — a cut-off read looks like the
+  whole truth to the model that asked. That covers a whole-file read over the
+  cap and a window that would cross it: ask for a smaller `limit` and keep
+  raising `offset` until you have what you need. A *single* line longer than
+  the cap is a dead end for `offset`/`limit` — no window can include it — so
+  the refusal names the line and points at `run_shell` for it. The result
+  carries `next_offset` (the line after the last one returned, `null` when
+  nothing more remains) and a `more` flag; the header and the continue-here
+  tail report the total line count when the file is small enough to count.
 - **Media reads**: a PDF is read through OCR — embedded text is extracted for
   free, scanned pages are rendered and transcribed by a vision model — and
   comes back as page-marked text, with `offset`/`limit` paging *pages* instead
@@ -191,22 +194,53 @@ endpoint works by pointing `tools.image_gen.base_url` at it.
   host — is taken at its word and runs keyless; no `Authorization` header is
   sent at all.
 
-`tools.image_gen.model` is required as soon as `base_url` is not OpenAI's,
-for the same reason: no image model id is portable between services. It may
-be left empty when `base_url` is empty or is `https://api.openai.com/v1`,
-where `gpt-image-1` is the default. A missing model is a doctor failure and
-an `available()` reason, never a guessed id.
+`tools.image_gen.model` is always required: no image model id is portable
+between services, and OpenAI retires them — `gpt-image-1` was shut down on
+23 October 2026, so a stale id fails every call. The committed config names
+`gpt-image-2`; point `base_url` at another host and name that host's model.
+A missing model is a doctor warning and an `available()` reason, never a
+guessed id.
 
 ```toml
 [tools.image_gen]
 base_url = "https://api.openai.com/v1"   # empty = this default
-model = ""                 # empty = gpt-image-1; required for any other host
+model = "gpt-image-2"       # the model id the endpoint serves
 api_key_env = "OPENAI_API_KEY"
 size = "1024x1024"           # default size; "auto" = provider default
 ```
 
 The committed configuration enables the tool. Remove `"image_gen"` from
 `tools.enabled` or set `tools.image_gen.enabled = false` to disable it.
+
+SenseNova (日日新) serves the same wire format from its own host, so switching
+to it is a config edit rather than a code path:
+
+```toml
+[tools.image_gen]
+base_url = "https://token.sensenova.cn/v1"   # token.sensenova.ai outside China
+model = "sensenova-u1.5-lite"                # or sensenova-u1.5-fast
+api_key_env = "SENSENOVA_API_KEY"            # the key its console issues
+```
+
+The same four settings in `.env` alone, since `.env` is loaded before the
+`LUMI__` overrides and needs no `config.toml` edit:
+
+```dotenv
+SENSENOVA_API_KEY=sk-...
+LUMI__TOOLS__IMAGE_GEN__BASE_URL=https://token.sensenova.cn/v1
+LUMI__TOOLS__IMAGE_GEN__MODEL=sensenova-u1.5-lite
+LUMI__TOOLS__IMAGE_GEN__API_KEY_ENV=SENSENOVA_API_KEY
+```
+
+Two differences from OpenAI bite in practice. `api_key_env` must name the
+variable that holds that host's key: a custom `base_url` is called keyless by
+default, so a 401 saying the authorization is missing means no header was sent,
+not that the key is wrong — and the failure text names the fix. Sizes are
+`auto` or `WIDTHxHEIGHT` with both sides multiples of 32 between 512 and 4096
+and a ratio no wider than 3:1; the `2K`/`4K` constants its documentation lists
+are rejected with a 400. Both `b64_json` and `url` answers are handled, so a
+`url` answer's 24-hour expiry never bites — the image is downloaded and saved
+in the same call.
 
 ## Editing files
 

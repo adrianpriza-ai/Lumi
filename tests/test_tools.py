@@ -347,6 +347,26 @@ async def test_write_into_the_workspace(files: FilesTool, config) -> None:
     assert (config.shell_cwd / "notes.md").read_text(encoding="utf-8") == "hello"
 
 
+def test_the_step_line_names_the_action_and_the_file(files: FilesTool) -> None:
+    """Every ``files`` call used to show up as the same "Files" step; the feed
+    now carries the action and the file it touches."""
+    assert files.step_detail({"action": "write", "path": "notes.md"}) == "files.write notes.md"
+    assert files.step_detail({"action": "edit", "path": "lumi/bot.py"}) == "files.edit lumi/bot.py"
+    assert files.step_detail({"action": "search", "pattern": "*.py"}) == "files.search *.py"
+    assert (
+        files.step_detail({"action": "upload", "paths": ["a.md", "b.csv"]})
+        == "files.upload a.md +1"
+    )
+    # Nothing to name, no action, or an action it does not know: the plain
+    # tool name, never an exception into the turn it is announcing.
+    assert files.step_detail({"action": "write"}) == "files.write"
+    assert files.step_detail({"action": "nonsense", "path": "x"}) == "files"
+    assert files.step_detail({}) == "files"
+    # A pasted multi-line or endless path stays one short line.
+    assert "\n" not in files.step_detail({"action": "write", "path": "a\nb"})
+    assert files.step_detail({"action": "write", "path": "x" * 200}).endswith("…")
+
+
 async def test_writing_a_protected_file_is_refused(files: FilesTool) -> None:
     # The registry turns this into a failed ToolResult for the model; called
     # directly it surfaces as ToolError.

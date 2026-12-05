@@ -1437,6 +1437,17 @@ STEP_LABELS = {
     # a page fetch another. Keys come from Tool.step_detail.
     "web.search": "🌐 Web Search",
     "web.fetch": "🌐 Web Fetch",
+    # A ``files`` step names its action and the file it touches, so the feed
+    # says "📝 Write notes.md" instead of one bare "📁 Files" for every call.
+    # Dotted like web.* and mcp.*, with the subject after the space.
+    "files.read": "📖 Read",
+    "files.write": "📝 Write",
+    "files.append": "📝 Append",
+    "files.edit": "✏️ Edit",
+    "files.list": "📂 List",
+    "files.search": "🔍 Search",
+    "files.stat": "🔎 Stat",
+    "files.upload": "📤 Upload",
     "mcp": "🔌 MCP",
     "mcp.search": "🔌 MCP Search",
     "mcp.execute": "🔌 MCP Code",
@@ -1453,11 +1464,13 @@ STEP_LABELS = {
 def step_label(kind: str, detail: str = "") -> str:
     """One step of a turn as a line of chat: ``🧠 Thinking``, ``💻 Run Bash``…
 
-    Two kinds carry their own text rather than a fixed label: a ``send`` step
+    Some kinds carry their own text rather than a fixed label: a ``send`` step
     says what was sent (the tool's ``step_detail`` is ``send <first words>``),
-    and the agent loop's ``budget`` / ``wrap_up`` steps say how much of the
-    tool budget is left — the owner sees the meter the model sees. The
-    ``safe_mode`` step explains a persona the model did not choose.
+    a ``files`` step names its action and the file (``files.write notes.md``
+    reads as ``📝 Write notes.md``), and the agent loop's ``budget`` /
+    ``wrap_up`` steps say how much of the tool budget is left — the owner sees
+    the meter the model sees. The ``safe_mode`` step explains a persona the
+    model did not choose.
     """
     if kind == "thinking":
         return STEP_LABELS["thinking"]
@@ -1470,6 +1483,10 @@ def step_label(kind: str, detail: str = "") -> str:
     if kind == "tool":
         if detail == "send" or detail.startswith("send "):
             return f"{STEP_LABELS['send']}{detail[len('send') :]}"
+        if detail.startswith("files."):
+            key, _, subject = detail.partition(" ")
+            if label := STEP_LABELS.get(key):
+                return f"{label} {subject}".rstrip()
         return STEP_LABELS.get(detail, f"🔧 {detail}")
     return f"· {kind}{f' {detail}' if detail else ''}"
 
