@@ -1511,6 +1511,7 @@ class Agent:
         *,
         source: str = "chat",
         hooks: TurnHooks | None = None,
+        declined_by_asker: bool = False,
     ) -> TurnResult:
         """Answer several pending actions with one decision, then continue.
 
@@ -1518,6 +1519,12 @@ class Agent:
         action is settled before the model is asked anything, so approving three
         commands costs one turn and reads as one answer, and a batch refusal is
         one instruction rather than the same "do not retry" note three times.
+
+        A refusal is the owner's, unless *declined_by_asker* says it came from
+        whoever asked for the action — a frontend may let them withdraw their
+        own request — in which case the model is told that, not that the owner
+        turned it down. An approval is always the owner's; the flag is ignored
+        for one.
         """
         conv = self.conversation(chat_id, source=source)
         ctx = self._context(source, chat_id, hooks)
@@ -1575,7 +1582,12 @@ class Agent:
                 used.append(action.tool)
                 artifacts.extend(tool_result.artifacts)
             else:
-                log.info("owner declined %s: %s", action.tool, action.preview[:120])
+                log.info(
+                    "%s declined %s: %s",
+                    "asker" if declined_by_asker else "owner",
+                    action.tool,
+                    action.preview[:120],
+                )
 
         if reapproval is not None:
             # A fresh uuid4 cannot collide with the queue or with the Telegram
@@ -1621,11 +1633,12 @@ class Agent:
         else:
             # One note for the whole refusal: repeating it per action would let
             # a batch decline read as several separate decisions.
+            who = "The person who asked withdrew" if declined_by_asker else "The owner declined"
             outcome = (
-                "[The owner declined this one. Do not run it, and do not retry it in another form.]"
+                f"[{who} this one. Do not run it, and do not retry it in another form.]"
                 if len(actions) == 1
                 else (
-                    f"[The owner declined all {len(actions)} of these. "
+                    f"[{who} all {len(actions)} of these. "
                     "Do not run them, and do not retry them in another form.]"
                 )
             )

@@ -1,6 +1,6 @@
 # Lumi Privacy Policy
 
-**Last updated: October 25, 2026**
+**Last updated: December 11, 2026**
 
 Lumi (`@Lumi_a_bot`) is an AI assistant that runs on Telegram. This policy explains what happens to the information you send it.
 
@@ -20,7 +20,7 @@ When you ask the bot to run a command, read or write a file, search the web, or 
 
 Four things happen to it: the reply is generated, the conversation stays continuous, the tasks you ask for get carried out, and notes you chose to save get recalled. Lumi does not build advertising profiles and does not sell personal information to anyone.
 
-Because the bot can act on your behalf, it also needs to know which instructions to trust. The account ID registered by the person running the instance is the owner, and the owner alone approves a pending action, manages the whitelist, erases saved notes, and clears or reloads a conversation. In a group chat the bot stays quiet unless you mention it, reply to it, or give it a command directly, so it does not answer every message in the room. Anyone else who tries gets a short refusal and nothing else. There are two exceptions, both set by the operator. A user the operator has explicitly allowlisted may use the bot in a private chat. And a group the operator has explicitly allowlisted opens the bot to every member of that room, who reach the same tools — so allow only rooms whose members you trust with that.
+Because the bot can act on your behalf, it also needs to know which instructions to trust. The account ID registered by the person running the instance is the owner, and the owner alone approves a pending action, manages the whitelist, erases saved notes, and clears or reloads a conversation. Cancelling is wider than approving: you may cancel an action you asked for and stop a request you started, and so may the owner, but nobody else's. In a group chat the bot stays quiet unless you mention it, reply to it, or give it a command directly, so it does not answer every message in the room. Anyone else who tries gets a short refusal and nothing else. There are two exceptions, both set by the operator. A user the operator has explicitly allowlisted may use the bot in a private chat. And a group the operator has explicitly allowlisted opens the bot to every member of that room, who reach the same tools — so allow only rooms whose members you trust with that.
 
 ### Services that receive your information
 

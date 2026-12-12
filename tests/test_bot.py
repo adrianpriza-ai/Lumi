@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 from conftest import FakeLLM, backdate, make_reply, make_store
 from telegram import Bot, Chat, InaccessibleMessage, Message, TextQuote, Update, User
-from telegram.error import TelegramError
+from telegram.error import BadRequest, TelegramError
 
 from lumi import __version__
 from lumi.agent import APPROVAL_TTL_SECONDS, Agent
@@ -43,6 +43,10 @@ from lumi.tools import build_registry
 CHAT = 42
 OWNER = 42
 STRANGER = 999
+#: Two members of a whitelisted group — distinct people, so a test can check
+#: that one of them cannot cancel what the other asked for.
+MEMBER = 777
+OTHER_MEMBER = 888
 
 
 class _FakeFile:
@@ -206,6 +210,44 @@ class DeadBot(FakeBot):
         raise TelegramError("chat is gone")
 
 
+class VanishedMessageBot(FakeBot):
+    """A FakeBot that refuses to reply to a message, the way Telegram does once
+    it has been deleted — and sends a plain message fine."""
+
+    async def send_message(self, chat_id: Any, text: str, **kwargs: Any) -> Any:
+        if "reply_to_message_id" in kwargs:
+            raise BadRequest("Bad Request: message to be replied not found")
+        return await super().send_message(chat_id, text, **kwargs)
+
+
+class HeldEditBot(FakeBot):
+    """A FakeBot whose first edit hangs until released — a slow Telegram.
+
+    ``held`` is set once an edit is waiting; setting ``release`` lets it and
+    every later edit through.
+    """
+
+    def __init__(self) -> None:
+        # Before the Bot constructor: TelegramObject freezes public attributes.
+        self._held = asyncio.Event()
+        self._release = asyncio.Event()
+        super().__init__()
+
+    @property
+    def held(self) -> asyncio.Event:
+        return self._held
+
+    @property
+    def release(self) -> asyncio.Event:
+        return self._release
+
+    async def edit_message_text(self, text: str, **kwargs: Any) -> Any:
+        if not self._held.is_set():
+            self._held.set()
+            await self._release.wait()
+        return await super().edit_message_text(text, **kwargs)
+
+
 def make_update(
     bot: Bot,
     text: str | None = None,
@@ -356,6 +398,47 @@ def documents(bot: FakeBot) -> list[dict[str, Any]]:
 def photos(bot: FakeBot) -> list[dict[str, Any]]:
     """Every photo the bot tried to send (payload bytes recorded)."""
     return [message for message in bot.sent if "photo" in message]
+
+
+def toast_texts(bot: FakeBot) -> str:
+    """Every answer a button tap got. PTB forwards the toast text as a keyword,
+    not a positional arg."""
+    return " ".join(
+        str(toast["args"][0]) if toast["args"] else str(toast.get("text", ""))
+        for toast in bot.toasts
+    )
+
+
+def step_notes(bot: FakeBot) -> list[tuple[int, dict[str, Any]]]:
+    """Every step note the bot sent, each with the message id it was given.
+
+    An approval card carries buttons too, so the notes are the keyboard
+    messages that are not cards. The id is the note's 1-based place in the
+    record — the number :class:`FakeBot` stamps on it when sending.
+    """
+    return [
+        (index, message)
+        for index, message in enumerate(bot.sent, 1)
+        if message.get("reply_markup") and "🔐" not in message.get("text", "")
+    ]
+
+
+def edits_to(bot: FakeBot, message_id: int) -> list[str]:
+    """Every text the bot edited into *message_id*, in order."""
+    return [edit["text"] for edit in bot.edits if edit.get("message_id") == message_id]
+
+
+def quotes(message: dict[str, Any]) -> int | None:
+    """The message a sent message replies to, in either form the fake records.
+
+    A message the bot threads by hand carries ``reply_to_message_id``; one it
+    sends through the library's reply shortcut carries the library's own
+    ``reply_parameters`` instead.
+    """
+    reply_parameters = message.get("reply_parameters")
+    if reply_parameters is not None:
+        return reply_parameters.message_id
+    return message.get("reply_to_message_id")
 
 
 @pytest.fixture(autouse=True)
@@ -794,6 +877,7 @@ async def test_an_expired_approval_loses_its_reply_origin_on_the_next_turn(confi
         await application.process_update(make_update(bot, "clean up the workspace", message_id=101))
         action_id = agent.conversation(CHAT).pending[0].id
         assert application.bot_data["pending_reply_to"][CHAT] == {action_id: 101}
+        assert askers_of(application, CHAT) == {action_id: {OWNER}}
 
         # Expire it the way the agent does: past the TTL, cancelled by the
         # agent's own expiry pass — no tap, no _resolve.
@@ -805,6 +889,7 @@ async def test_an_expired_approval_loses_its_reply_origin_on_the_next_turn(confi
         await application.shutdown()
 
     assert action_id not in application.bot_data.get("pending_reply_to", {}).get(CHAT, {})
+    assert action_id not in askers_of(application, CHAT), "its asker goes with it"
 
 
 async def test_a_still_pending_approval_keeps_its_reply_origin(config) -> None:
@@ -839,11 +924,14 @@ async def test_a_still_pending_approval_keeps_its_reply_origin(config) -> None:
     origins = application.bot_data["pending_reply_to"][CHAT]
     assert pending[0].id not in origins
     assert origins[pending[1].id] == 101, "the survivor keeps its original origin"
+    assert askers_of(application, CHAT) == {pending[1].id: {OWNER}}, "and its asker"
 
 
 async def test_reset_still_clears_the_reply_origins(config) -> None:
-    """The origins map is not agent state; /reset must empty the chat's slice
-    of it directly, pending actions included."""
+    """The per-action maps are not agent state; /reset must empty the chat's
+    slice of them directly, pending actions included — the paused note with
+    the rest, so a later approval never continues a note of a conversation
+    that was cleared."""
     application, bot, agent = build(
         config,
         [make_reply("", [("c1", "run_shell", {"command": "rm -rf workspace/tmp"})])],
@@ -851,13 +939,17 @@ async def test_reset_still_clears_the_reply_origins(config) -> None:
     await application.initialize()
     try:
         await application.process_update(make_update(bot, "clean up the workspace", message_id=101))
-        assert agent.conversation(CHAT).pending
+        action_id = agent.conversation(CHAT).pending[0].id
         assert application.bot_data["pending_reply_to"][CHAT]
+        assert askers_of(application, CHAT)
+        assert action_id in application.bot_data["pending_feed"][CHAT]
         await application.process_update(make_update(bot, "/reset", message_id=102))
     finally:
         await application.shutdown()
 
     assert CHAT not in application.bot_data.get("pending_reply_to", {})
+    assert CHAT not in application.bot_data.get("pending_askers", {})
+    assert CHAT not in application.bot_data.get("pending_feed", {})
 
 
 async def test_tapping_cancel_declines_the_command(config) -> None:
@@ -920,15 +1012,45 @@ async def test_model_asks_for_approval_from_plain_text(config) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# approval authority (owner only)
+# approval authority
 # --------------------------------------------------------------------------- #
 #
 # ``_is_allowed`` answers "may this person talk to the bot" — it lets in the
-# owner, whitelisted users and every member of a whitelisted group. Approval is
-# a separate, owner-reserved decision (lumi/agent.py, docs/policy/policy.md),
-# so every way of resolving a pending action re-checks ``_is_owner`` itself.
+# owner, whitelisted users and every member of a whitelisted group. Running a
+# pending action is a separate, owner-reserved decision (lumi/agent.py,
+# docs/policy/policy.md), so every way of approving re-checks ``_is_owner``
+# itself. Cancelling one is not reserved: whoever asked for it may withdraw
+# it, and so may the owner — nobody else. Each button below is driven as the
+# asker, as another member, and as the owner.
 
 RISKY_TURN = ("c1", "run_shell", {"command": "rm -rf workspace/tmp"})
+
+
+def in_group(user_id: int, message_id: int = 1) -> dict[str, Any]:
+    """Update kwargs placing a message in the whitelisted group, from *user_id*."""
+    return {
+        "chat_id": WHITELISTED_GROUP,
+        "chat_type": "supergroup",
+        "user_id": user_id,
+        "message_id": message_id,
+    }
+
+
+def tap(bot: Bot, data: str, user_id: int) -> Update:
+    """An inline-button tap by *user_id* in the whitelisted group."""
+    return make_callback(
+        bot, data, chat_id=WHITELISTED_GROUP, chat_type="supergroup", user_id=user_id
+    )
+
+
+def askers_of(application: Any, chat_id: int | str | None = None) -> dict[str, set[int]]:
+    """Who the bot recorded as having asked for each pending action of *chat_id*.
+
+    The whitelisted group by default — resolved in the body because its id is
+    defined further down this file.
+    """
+    chat_id = WHITELISTED_GROUP if chat_id is None else chat_id
+    return application.bot_data.get("pending_askers", {}).get(chat_id, {})
 
 
 async def test_a_group_member_cannot_tap_run_it(config) -> None:
@@ -1004,8 +1126,10 @@ async def test_a_whitelisted_user_cannot_tap_run_it_in_their_own_chat(config) ->
     assert "should never narrate an approval" not in texts(bot)
 
 
-async def test_a_group_member_cannot_approve_or_deny_by_command(config) -> None:
-    """``/approve`` and ``/deny`` are owner-only, same as the button."""
+@pytest.mark.parametrize("command", ["/approve", "/yes", "/y"])
+async def test_a_group_member_cannot_approve_by_command(config, command) -> None:
+    """``/approve`` is owner-only, same as the button — for the member who
+    raised the action no less than for anyone else in the room."""
     config.bot.whitelisted_groups = [str(WHITELISTED_GROUP)]
     config.bot.always_reply_chats = [str(WHITELISTED_GROUP)]
     application, bot, agent = build(
@@ -1015,32 +1139,410 @@ async def test_a_group_member_cannot_approve_or_deny_by_command(config) -> None:
     await application.initialize()
     try:
         await application.process_update(
-            make_update(
-                bot,
-                "clean up the workspace",
-                chat_id=WHITELISTED_GROUP,
-                chat_type="supergroup",
-                user_id=STRANGER,
-            )
+            make_update(bot, "clean up the workspace", **in_group(MEMBER))
         )
-        for command, message_id in (("/approve", 8), ("/deny", 9)):
-            await application.process_update(
-                make_update(
-                    bot,
-                    command,
-                    message_id=message_id,
-                    chat_id=WHITELISTED_GROUP,
-                    chat_type="supergroup",
-                    user_id=STRANGER,
-                )
-            )
+        await application.process_update(
+            make_update(bot, command, **in_group(MEMBER, message_id=8))
+        )
     finally:
         await application.shutdown()
 
-    body = texts(bot).lower()
-    assert body.count("only the owner") == 2, body
     assert agent.conversation(WHITELISTED_GROUP).pending
     assert "should never narrate an approval" not in texts(bot)
+    assert "only the owner can approve a pending action" in texts(bot)
+
+
+@pytest.mark.parametrize("command", ["/deny", "/no", "/n"])
+async def test_the_asker_can_withdraw_their_own_action_by_command(config, command) -> None:
+    """``/deny`` from whoever asked cancels their waiting action.
+
+    Until cancel was opened to the asker, a whitelisted user could raise an
+    approval they then had no way to take back: it sat until the owner
+    answered or the 12-hour TTL ran out.
+    """
+    config.bot.whitelisted_groups = [str(WHITELISTED_GROUP)]
+    config.bot.always_reply_chats = [str(WHITELISTED_GROUP)]
+    application, bot, agent = build(
+        config,
+        [make_reply("", [RISKY_TURN]), make_reply("ok, i left it alone")],
+    )
+    await application.initialize()
+    try:
+        await application.process_update(
+            make_update(bot, "clean up the workspace", **in_group(MEMBER))
+        )
+        await application.process_update(
+            make_update(bot, command, **in_group(MEMBER, message_id=8))
+        )
+    finally:
+        await application.shutdown()
+
+    assert not agent.conversation(WHITELISTED_GROUP).pending
+    assert "ok, i left it alone" in texts(bot)
+    # The model is told who cancelled. In a room the owner is not the only one
+    # who can, and "the owner declined" would be a different event to narrate.
+    notes = [
+        message["content"]
+        for message in agent.conversation(WHITELISTED_GROUP).messages
+        if message["role"] == "user" and "withdrew" in message["content"]
+    ]
+    assert notes == [
+        "[The person who asked withdrew this one. Do not run it, and do not retry it in another form.]"
+    ]
+
+
+async def test_another_members_deny_leaves_the_action_waiting(config) -> None:
+    """``/deny`` from a member with nothing waiting of their own is refused —
+    and says so without naming whose is."""
+    config.bot.whitelisted_groups = [str(WHITELISTED_GROUP)]
+    config.bot.always_reply_chats = [str(WHITELISTED_GROUP)]
+    application, bot, agent = build(
+        config,
+        [make_reply("", [RISKY_TURN]), make_reply("should never narrate a refusal")],
+    )
+    await application.initialize()
+    try:
+        await application.process_update(
+            make_update(bot, "clean up the workspace", **in_group(MEMBER))
+        )
+        await application.process_update(
+            make_update(bot, "/deny", **in_group(OTHER_MEMBER, message_id=8))
+        )
+    finally:
+        await application.shutdown()
+
+    assert agent.conversation(WHITELISTED_GROUP).pending
+    assert "should never narrate a refusal" not in texts(bot)
+    assert "nothing of yours is waiting for approval" in texts(bot)
+
+
+async def test_the_asker_can_cancel_their_own_action_from_the_card(config) -> None:
+    """The card's cancel button answers to whoever raised the action, not only
+    to the owner."""
+    config.bot.whitelisted_groups = [str(WHITELISTED_GROUP)]
+    config.bot.always_reply_chats = [str(WHITELISTED_GROUP)]
+    application, bot, agent = build(
+        config,
+        [make_reply("", [RISKY_TURN]), make_reply("understood, i left it alone")],
+    )
+    await application.initialize()
+    try:
+        await application.process_update(
+            make_update(bot, "clean up the workspace", **in_group(MEMBER))
+        )
+        cancel = approvals(bot)[0]["reply_markup"].inline_keyboard[0][1]
+        assert cancel.text == "cancel"
+        await application.process_update(tap(bot, cancel.callback_data, MEMBER))
+    finally:
+        await application.shutdown()
+
+    assert not agent.conversation(WHITELISTED_GROUP).pending
+    assert "understood, i left it alone" in texts(bot)
+
+
+async def test_another_member_cannot_cancel_someone_elses_action(config) -> None:
+    """Cancel is the asker's and the owner's — not the room's.
+
+    A whitelisted group opens the bot to every member, so ``_is_allowed`` lets
+    this tap through. Stopped there, anyone in the room could withdraw
+    anyone's request.
+    """
+    config.bot.whitelisted_groups = [str(WHITELISTED_GROUP)]
+    config.bot.always_reply_chats = [str(WHITELISTED_GROUP)]
+    application, bot, agent = build(
+        config,
+        [make_reply("", [RISKY_TURN]), make_reply("should never narrate a refusal")],
+    )
+    await application.initialize()
+    try:
+        await application.process_update(
+            make_update(bot, "clean up the workspace", **in_group(MEMBER))
+        )
+        cancel = approvals(bot)[0]["reply_markup"].inline_keyboard[0][1]
+        await application.process_update(tap(bot, cancel.callback_data, OTHER_MEMBER))
+    finally:
+        await application.shutdown()
+
+    assert agent.conversation(WHITELISTED_GROUP).pending, "the tap must not resolve the action"
+    assert "should never narrate a refusal" not in texts(bot)
+    assert "only the person who asked or the owner can cancel" in toast_texts(bot)
+
+
+async def test_the_owner_can_cancel_a_members_action(config) -> None:
+    """Positive control for the other direction: the owner may withdraw what
+    somebody else asked for, the same way they may run it."""
+    config.bot.whitelisted_groups = [str(WHITELISTED_GROUP)]
+    config.bot.always_reply_chats = [str(WHITELISTED_GROUP)]
+    application, bot, agent = build(
+        config,
+        [make_reply("", [RISKY_TURN]), make_reply("the owner said no, so i left it")],
+    )
+    await application.initialize()
+    try:
+        await application.process_update(
+            make_update(bot, "clean up the workspace", **in_group(MEMBER))
+        )
+        cancel = approvals(bot)[0]["reply_markup"].inline_keyboard[0][1]
+        await application.process_update(tap(bot, cancel.callback_data, OWNER))
+    finally:
+        await application.shutdown()
+
+    assert not agent.conversation(WHITELISTED_GROUP).pending
+    assert "the owner said no" in texts(bot)
+
+
+async def test_cancel_all_from_an_asker_leaves_the_other_members_action(config) -> None:
+    """``cancel all`` means all of *yours*. One card holding a request from
+    each of two members: a member's bulk cancel takes theirs and leaves the
+    other on the card, still answerable by its asker or the owner."""
+    config.bot.whitelisted_groups = [str(WHITELISTED_GROUP)]
+    config.bot.always_reply_chats = [str(WHITELISTED_GROUP)]
+    application, bot, agent = build(
+        config,
+        [
+            make_reply("", [RISKY_TURN]),
+            make_reply("", [("c2", "run_shell", {"command": "chmod -R 700 workspace/out"})]),
+            make_reply("left yours alone"),
+        ],
+    )
+    await application.initialize()
+    try:
+        await application.process_update(
+            make_update(bot, "clean up the workspace", **in_group(MEMBER))
+        )
+        await application.process_update(
+            make_update(bot, "lock down the build", **in_group(OTHER_MEMBER, message_id=2))
+        )
+        card = approvals(bot)[-1]
+        assert [button.text for row in card["reply_markup"].inline_keyboard for button in row] == [
+            "run 1",
+            "cancel 1",
+            "run 2",
+            "cancel 2",
+            "run all",
+            "cancel all",
+        ]
+        first, _second = [action.id for action in agent.conversation(WHITELISTED_GROUP).pending]
+        cancel_all = card["reply_markup"].inline_keyboard[-1][1]
+        await application.process_update(tap(bot, cancel_all.callback_data, OTHER_MEMBER))
+    finally:
+        await application.shutdown()
+
+    assert [action.id for action in agent.conversation(WHITELISTED_GROUP).pending] == [first], (
+        "only the tapper's own action goes"
+    )
+    assert "cancelled the ones you asked for" in toast_texts(bot)
+    # What is left is drawn back onto the card they tapped.
+    redrawn = [edit for edit in bot.edits if "needs your approval" in edit["text"]]
+    assert "rm -rf workspace/tmp" in redrawn[-1]["text"]
+    assert "chmod -R 700 workspace/out" not in redrawn[-1]["text"]
+
+
+async def test_cancelling_your_own_button_on_a_shared_card_is_just_ok(config) -> None:
+    """One button, one action of their own: there is nothing to explain, so
+    the tap is answered ``ok`` — not with the note a partial bulk cancel gets."""
+    config.bot.whitelisted_groups = [str(WHITELISTED_GROUP)]
+    config.bot.always_reply_chats = [str(WHITELISTED_GROUP)]
+    application, bot, agent = build(
+        config,
+        [
+            make_reply("", [RISKY_TURN]),
+            make_reply("", [("c2", "run_shell", {"command": "chmod -R 700 workspace/out"})]),
+            make_reply("left it alone"),
+        ],
+    )
+    await application.initialize()
+    try:
+        await application.process_update(
+            make_update(bot, "clean up the workspace", **in_group(MEMBER))
+        )
+        await application.process_update(
+            make_update(bot, "lock down the build", **in_group(OTHER_MEMBER, message_id=2))
+        )
+        own_cancel = approvals(bot)[-1]["reply_markup"].inline_keyboard[1][1]
+        assert own_cancel.text == "cancel 2"
+        await application.process_update(tap(bot, own_cancel.callback_data, OTHER_MEMBER))
+    finally:
+        await application.shutdown()
+
+    assert [action.tool for action in agent.conversation(WHITELISTED_GROUP).pending] == [
+        "run_shell"
+    ]
+    assert "left it alone" in texts(bot)
+    assert toast_texts(bot) == "ok"
+
+
+async def test_tapping_cancel_on_your_already_answered_button_is_no_refusal(config) -> None:
+    """An action settled by command leaves its card's buttons in place. On that
+    stale button its own asker is told nothing of theirs is waiting — not
+    refused as if only the asker or the owner could cancel, which is an answer
+    for somebody else."""
+    config.bot.whitelisted_groups = [str(WHITELISTED_GROUP)]
+    config.bot.always_reply_chats = [str(WHITELISTED_GROUP)]
+    application, bot, agent = build(
+        config,
+        [
+            make_reply("", [RISKY_TURN]),
+            make_reply("", [("c2", "run_shell", {"command": "chmod -R 700 workspace/out"})]),
+            make_reply("left mine alone"),
+            make_reply("should never narrate a stale tap"),
+        ],
+    )
+    await application.initialize()
+    try:
+        await application.process_update(
+            make_update(bot, "clean up the workspace", **in_group(MEMBER))
+        )
+        own_cancel = approvals(bot)[0]["reply_markup"].inline_keyboard[0][1]
+        await application.process_update(
+            make_update(bot, "lock down the build", **in_group(OTHER_MEMBER, message_id=2))
+        )
+        # Withdrawn by command, so the card keeps its buttons.
+        await application.process_update(
+            make_update(bot, "/deny", **in_group(MEMBER, message_id=3))
+        )
+        assert len(agent.conversation(WHITELISTED_GROUP).pending) == 1, (
+            "only the other member's is left"
+        )
+        bot._toasts.clear()
+        await application.process_update(tap(bot, own_cancel.callback_data, MEMBER))
+    finally:
+        await application.shutdown()
+
+    assert len(agent.conversation(WHITELISTED_GROUP).pending) == 1, (
+        "the other member's is untouched"
+    )
+    assert "nothing of yours is waiting for approval" in texts(bot)
+    assert "only the person who asked" not in toast_texts(bot)
+    assert agent.llm.index == 3, "a stale tap must not reach the model"
+
+
+async def test_an_action_raised_by_a_resumed_turn_is_still_the_askers(config) -> None:
+    """The owner runs one action and the model, carrying on with the request,
+    asks for another. The person who asked has not changed: they can cancel
+    the new action, and another member still cannot."""
+    config.bot.whitelisted_groups = [str(WHITELISTED_GROUP)]
+    config.bot.always_reply_chats = [str(WHITELISTED_GROUP)]
+    application, bot, agent = build(
+        config,
+        [
+            make_reply("", [RISKY_TURN]),
+            make_reply("", [("c2", "run_shell", {"command": "chmod -R 700 workspace/out"})]),
+            make_reply("left the second one alone"),
+        ],
+    )
+    await application.initialize()
+    try:
+        await application.process_update(
+            make_update(bot, "clean up the workspace", **in_group(MEMBER))
+        )
+        run_it = approvals(bot)[0]["reply_markup"].inline_keyboard[0][0]
+        await application.process_update(tap(bot, run_it.callback_data, OWNER))
+        cancel = approvals(bot)[-1]["reply_markup"].inline_keyboard[0][1]
+        await application.process_update(tap(bot, cancel.callback_data, OTHER_MEMBER))
+        assert len(agent.conversation(WHITELISTED_GROUP).pending) == 1
+        await application.process_update(tap(bot, cancel.callback_data, MEMBER))
+    finally:
+        await application.shutdown()
+
+    assert not agent.conversation(WHITELISTED_GROUP).pending
+    assert "left the second one alone" in texts(bot)
+
+
+async def test_a_reused_tool_call_id_belongs_to_its_new_asker(config) -> None:
+    """A backend that numbers its tool calls afresh on every reply hands a new
+    action the id of an old one.
+
+    Askers are matched by the action object for that reason. Keyed by id
+    alone, an action raised after the first expired on its TTL — nothing pops
+    an expired action's asker — would inherit it, and the first asker could
+    cancel a request they never made while its real asker could not.
+    """
+    config.bot.whitelisted_groups = [str(WHITELISTED_GROUP)]
+    config.bot.always_reply_chats = [str(WHITELISTED_GROUP)]
+    application, bot, agent = build(
+        config,
+        [
+            make_reply("", [RISKY_TURN]),
+            make_reply("", [("c1", "run_shell", {"command": "chmod -R 700 workspace/out"})]),
+            make_reply("left it alone"),
+        ],
+    )
+    await application.initialize()
+    try:
+        await application.process_update(
+            make_update(bot, "clean up the workspace", **in_group(MEMBER))
+        )
+        # Expired the way the agent does it: past the TTL, cancelled with no tap.
+        agent.conversation(WHITELISTED_GROUP).pending[0].created -= APPROVAL_TTL_SECONDS + 60
+        agent._expire_approvals()
+        await application.process_update(
+            make_update(bot, "lock down the build", **in_group(OTHER_MEMBER, message_id=2))
+        )
+        reused = agent.conversation(WHITELISTED_GROUP).pending[0].id
+        assert reused == RISKY_TURN[0]
+        assert askers_of(application) == {reused: {OTHER_MEMBER}}
+
+        cancel = approvals(bot)[-1]["reply_markup"].inline_keyboard[0][1]
+        await application.process_update(tap(bot, cancel.callback_data, MEMBER))
+        assert agent.conversation(WHITELISTED_GROUP).pending, (
+            "the id is no longer the first asker's"
+        )
+        await application.process_update(tap(bot, cancel.callback_data, OTHER_MEMBER))
+    finally:
+        await application.shutdown()
+
+    assert not agent.conversation(WHITELISTED_GROUP).pending
+    assert "left it alone" in texts(bot)
+
+
+async def test_deny_withdraws_the_oldest_live_action_of_the_asker(config) -> None:
+    """An expired action can still sit in the queue: the agent drops it on its
+    own TTL pass, which has not run yet.
+
+    ``/deny`` used to take the oldest of the asker's entries whatever its age,
+    so it settled the expired one, answered "that request expired", and left
+    the next of theirs waiting — the same command withdrew nothing.
+    """
+    config.bot.whitelisted_groups = [str(WHITELISTED_GROUP)]
+    config.bot.always_reply_chats = [str(WHITELISTED_GROUP)]
+    application, bot, agent = build(
+        config,
+        [
+            make_reply("", [RISKY_TURN]),
+            make_reply("", [("c2", "run_shell", {"command": "chmod -R 700 workspace/out"})]),
+            make_reply("left the second one alone"),
+            make_reply("should never narrate the expired one"),
+        ],
+    )
+    await application.initialize()
+    try:
+        await application.process_update(
+            make_update(bot, "clean up the workspace", **in_group(MEMBER))
+        )
+        await application.process_update(
+            make_update(bot, "lock down the build", **in_group(MEMBER, message_id=2))
+        )
+        first, second = agent.conversation(WHITELISTED_GROUP).pending
+        assert second.id != first.id
+        # Past the TTL, but not yet reaped: the expiry pass has not run.
+        first.created -= APPROVAL_TTL_SECONDS + 60
+        await application.process_update(make_update(bot, "/deny", **in_group(MEMBER, 3)))
+        assert [a.id for a in agent.conversation(WHITELISTED_GROUP).pending] == [first.id]
+        assert "left the second one alone" in texts(bot)
+        assert "expired" not in texts(bot)
+        assert "nothing of yours" not in texts(bot), "there was a live one to withdraw"
+        assert agent.llm.index == 3, "the live action was withdrawn, not the expired one"
+        # A second /deny has only the expired one left: it refuses rather than
+        # settle a request that is waiting on nobody, and never reaches the model.
+        bot._sent.clear()
+        await application.process_update(make_update(bot, "/deny", **in_group(MEMBER, 4)))
+    finally:
+        await application.shutdown()
+
+    assert [a.id for a in agent.conversation(WHITELISTED_GROUP).pending] == [first.id]
+    assert "nothing of yours is waiting for approval" in texts(bot)
+    assert agent.llm.index == 3, "the expired one was not settled"
 
 
 async def test_the_owner_still_approves_a_pending_action_in_the_group(config) -> None:
@@ -3423,6 +3925,50 @@ async def test_a_short_step_run_stays_plain_unfolded_lines() -> None:
     assert "<blockquote" not in rendered and "steps ·" not in rendered
 
 
+async def test_a_step_note_quotes_the_message_it_is_pointed_at() -> None:
+    """The note goes out as a reply to the asker's message. The answer under it
+    already quoted the request; the note was the one bot message in a group
+    that did not say whose it was."""
+    bot = FakeBot()
+    feed = StepFeed(bot, CHAT, reply_to=101)
+
+    await feed.step("thinking")
+    await feed.step("tool", "run_shell")
+
+    assert bot.sent[0]["reply_to_message_id"] == 101
+    # One note, edited from there: the quote stays on it, and no later step
+    # starts a second message that would not carry it.
+    await feed.step("tool", "read_file")
+    assert len(bot.sent) == 1
+    assert bot.edits[-1]["text"].splitlines()[-1] == "📖 Read File"
+
+
+async def test_a_step_note_with_nobody_to_quote_quotes_nothing() -> None:
+    bot = FakeBot()
+    feed = StepFeed(bot, CHAT)
+
+    await feed.step("thinking")
+    await feed.step("tool", "run_shell")
+
+    assert "reply_to_message_id" not in bot.sent[0]
+
+
+async def test_a_step_note_survives_a_deleted_asker_message() -> None:
+    """Telegram refuses to reply to a message deleted while the turn ran. The
+    note must still go out, and still carry its ✖ button."""
+    bot = VanishedMessageBot()
+    feed = StepFeed(bot, CHAT, reply_to=101)
+
+    await feed.step("thinking")
+    await feed.step("tool", "run_shell")
+
+    assert len(bot.sent) == 1
+    assert "reply_to_message_id" not in bot.sent[0]
+    assert [button.text for button in bot.sent[0]["reply_markup"].inline_keyboard[0]] == [
+        "✖ cancel"
+    ]
+
+
 def test_step_labels_read_the_way_the_owner_sees_them() -> None:
     """The feed names capabilities, not internals: a content search is a
     Search, and the web step says which action ran."""
@@ -3487,28 +4033,418 @@ async def test_the_step_message_offers_only_the_cancel_button(config) -> None:
     assert bot.markup_edits, "the finished turn must drop the cancel button"
 
 
+async def test_each_step_note_replies_to_its_own_asker_in_a_group(config) -> None:
+    """Two members asking one after the other: each note quotes the message
+    that started its turn. Both notes used to land as bare messages, with
+    nothing in the room to say which request each one belonged to."""
+    config.bot.whitelisted_groups = [str(WHITELISTED_GROUP)]
+    config.bot.always_reply_chats = [str(WHITELISTED_GROUP)]
+    application, bot, _ = build(
+        config,
+        [
+            make_reply("", [("c1", "run_shell", {"command": "echo hi"})]),
+            make_reply("first answer"),
+            make_reply("", [("c2", "run_shell", {"command": "echo ho"})]),
+            make_reply("second answer"),
+        ],
+    )
+    await application.initialize()
+    try:
+        await application.process_update(make_update(bot, "run echo hi", **in_group(MEMBER, 201)))
+        await application.process_update(
+            make_update(bot, "run echo ho", **in_group(OTHER_MEMBER, 202))
+        )
+    finally:
+        await application.shutdown()
+
+    notes = [message for message in bot.sent if message.get("reply_markup")]
+    assert [message["reply_to_message_id"] for message in notes] == [201, 202]
+
+
+async def test_a_private_step_note_quotes_nothing(config) -> None:
+    """One person is talking in a private chat, and a quote on every note
+    would be chrome: the note keeps the plain look it always had."""
+    bot, _ = await send(
+        config,
+        [
+            make_reply("", [("c1", "run_shell", {"command": "echo hi"})]),
+            make_reply("it said hi"),
+        ],
+        "run echo hi",
+        message_id=301,
+    )
+    note = next(message for message in bot.sent if message.get("reply_markup"))
+    assert "reply_to_message_id" not in note
+
+
+async def test_a_note_started_by_an_approval_quotes_the_request(config) -> None:
+    """The owner's tap carries no message of its own to hang a note on. When
+    an approval has to start a fresh one — the request ran with the step list
+    off — it replies to the requester's message: the thread its answers go out
+    on."""
+    config.bot.whitelisted_groups = [str(WHITELISTED_GROUP)]
+    config.bot.always_reply_chats = [str(WHITELISTED_GROUP)]
+    config.llm.show_reasoning = False
+    application, bot, _ = build(
+        config,
+        [make_reply("", [RISKY_TURN]), make_reply("all done")],
+    )
+    await application.initialize()
+    try:
+        await application.process_update(
+            make_update(bot, "clean up the workspace", **in_group(MEMBER, 401))
+        )
+        assert step_notes(bot) == [], "no step list, no note"
+        config.llm.show_reasoning = True
+        run_it = approvals(bot)[0]["reply_markup"].inline_keyboard[0][0]
+        await application.process_update(tap(bot, run_it.callback_data, OWNER))
+    finally:
+        await application.shutdown()
+
+    ((_, note),) = step_notes(bot)
+    assert note["reply_to_message_id"] == 401
+
+
+async def test_an_approval_is_written_on_its_own_requests_note(config) -> None:
+    """Two members each pause on an approval, and the owner answers them one
+    at a time: each decision lands on the note of the request it answers.
+
+    The paused note used to be stashed once per chat, so the second member's
+    pause replaced the first one's. Her "(approved)" — and the steps of her
+    continuation — then landed on his note, under his quote, while hers went on
+    saying "Waiting for your approval".
+    """
+    config.bot.whitelisted_groups = [str(WHITELISTED_GROUP)]
+    config.bot.always_reply_chats = [str(WHITELISTED_GROUP)]
+    application, bot, _ = build(
+        config,
+        [
+            make_reply("", [RISKY_TURN]),
+            make_reply("", [("c2", "run_shell", {"command": "chmod -R 700 workspace/out"})]),
+            make_reply("first one done"),
+            make_reply("second one done"),
+        ],
+    )
+    await application.initialize()
+    try:
+        await application.process_update(
+            make_update(bot, "clean up the workspace", **in_group(MEMBER, 501))
+        )
+        await application.process_update(
+            make_update(bot, "lock down the build", **in_group(OTHER_MEMBER, 502))
+        )
+        ((first_id, first), (second_id, second)) = step_notes(bot)
+        assert [first["reply_to_message_id"], second["reply_to_message_id"]] == [501, 502]
+
+        first_card, second_card = approvals(bot)
+        run_first = first_card["reply_markup"].inline_keyboard[0][0]
+        await application.process_update(tap(bot, run_first.callback_data, OWNER))
+        # Four steps now, so her note has folded into its summary; the step
+        # lines are still there, one per line inside the quote.
+        assert "💻 Run Bash (approved)" in edits_to(bot, first_id)[-1].splitlines()
+        assert "(approved)" not in "\n".join(edits_to(bot, second_id)), (
+            "her decision is not written on his note"
+        )
+        assert edits_to(bot, second_id)[-1].splitlines()[-1] == "⏸ Waiting for your approval"
+
+        run_second = second_card["reply_markup"].inline_keyboard[1][0]
+        await application.process_update(tap(bot, run_second.callback_data, OWNER))
+    finally:
+        await application.shutdown()
+
+    assert "💻 Run Bash (approved)" in edits_to(bot, second_id)[-1].splitlines()
+    assert "first one done" in texts(bot) and "second one done" in texts(bot)
+
+
+async def test_run_all_annotates_every_requests_note(config) -> None:
+    """``run all`` answers a card holding two members' requests at once. Both
+    notes say so, each for its own request; the one continuation that follows
+    is written under the first."""
+    config.bot.whitelisted_groups = [str(WHITELISTED_GROUP)]
+    config.bot.always_reply_chats = [str(WHITELISTED_GROUP)]
+    application, bot, _ = build(
+        config,
+        [
+            make_reply("", [RISKY_TURN]),
+            make_reply("", [("c2", "run_shell", {"command": "chmod -R 700 workspace/out"})]),
+            make_reply("both done"),
+        ],
+    )
+    await application.initialize()
+    try:
+        await application.process_update(
+            make_update(bot, "clean up the workspace", **in_group(MEMBER, 501))
+        )
+        await application.process_update(
+            make_update(bot, "lock down the build", **in_group(OTHER_MEMBER, 502))
+        )
+        ((first_id, _first), (second_id, _second)) = step_notes(bot)
+        run_all = approvals(bot)[-1]["reply_markup"].inline_keyboard[-1][0]
+        await application.process_update(tap(bot, run_all.callback_data, OWNER))
+    finally:
+        await application.shutdown()
+
+    # Her note: the two steps it paused on, the decision on its own line, and
+    # the continuation's — a tool step and a model call — folded under a count.
+    assert edits_to(bot, first_id)[-1] == (
+        "▸ 4 steps\n<blockquote expandable>🧠 Thinking\n💻 Run Bash (approved)\n"
+        "💻 Run Bash\n🧠 Thinking</blockquote>"
+    )
+    # His: only the decision, for the request it answers. (The second run is
+    # not a second line: identical neighbours collapse, as they always have.)
+    assert edits_to(bot, second_id)[-1].splitlines() == [
+        "🧠 Thinking",
+        "💻 Run Bash (approved)",
+    ]
+    assert "both done" in texts(bot)
+
+
+async def test_an_approval_still_finds_its_note_after_another_turn(config) -> None:
+    """A plain turn in between — nothing paused, nothing answered — must not
+    make the waiting request lose its note. It used to: any turn that ended
+    without pausing dropped the stash, so the approval opened a second note and
+    left the first saying "Waiting for your approval" for good."""
+    application, bot, _ = build(
+        config,
+        [make_reply("", [RISKY_TURN]), make_reply("just chatting"), make_reply("it is gone")],
+    )
+    await application.initialize()
+    try:
+        await application.process_update(make_update(bot, "clean up the workspace"))
+        ((note_id, _note),) = step_notes(bot)
+        await application.process_update(make_update(bot, "hello again", message_id=2))
+        assert len(step_notes(bot)) == 1, "a turn that touches no tool opens no note"
+
+        run_it = approvals(bot)[0]["reply_markup"].inline_keyboard[0][0]
+        bot._sent.clear()
+        await application.process_update(make_callback(bot, run_it.callback_data))
+    finally:
+        await application.shutdown()
+
+    assert step_notes(bot) == [], "the approval must continue the request's own note"
+    assert "💻 Run Bash (approved)" in edits_to(bot, note_id)[-1]
+    assert "it is gone" in texts(bot)
+
+
+async def test_an_approval_draws_no_steps_once_the_step_list_is_off(config) -> None:
+    """``/reasoning off`` while a request waits, then the approval: nothing
+    more is drawn into the old note. The continuation used to go on adding
+    steps to it — and offering its ✖ button — whatever the owner had set."""
+    application, bot, _ = build(
+        config,
+        [make_reply("", [RISKY_TURN]), make_reply("it is gone")],
+    )
+    await application.initialize()
+    try:
+        await application.process_update(make_update(bot, "clean up the workspace"))
+        ((note_id, _note),) = step_notes(bot)
+        config.llm.show_reasoning = False
+        edits, removals = len(bot.edits), len(bot.markup_edits)
+        await application.process_update(make_update(bot, "/approve", message_id=2))
+    finally:
+        await application.shutdown()
+
+    assert bot.edits[edits:] == [], "the paused note is left as it was"
+    assert bot.markup_edits[removals:] == [], "and no button was put back on it"
+    assert "it is gone" in texts(bot)
+    assert edits_to(bot, note_id)[-1].splitlines()[-1] == "⏸ Waiting for your approval"
+
+
+async def test_a_request_raised_while_another_was_queued_keeps_its_asker(config) -> None:
+    """Bob's message arrives while Alice's turn is still running, before it
+    pauses on an approval. Her action is not his.
+
+    What was already waiting used to be snapshotted the moment his message
+    was accepted — before her turn had raised anything — so his own turn then
+    filed her action under his name: he could withdraw a request he never
+    made, she could not withdraw her own, and its approval was written on his
+    note."""
+    config.bot.whitelisted_groups = [str(WHITELISTED_GROUP)]
+    config.bot.always_reply_chats = [str(WHITELISTED_GROUP)]
+    application, bot, agent = build(
+        config,
+        [
+            make_reply("", [RISKY_TURN]),
+            make_reply("", [("c2", "run_shell", {"command": "chmod -R 700 workspace/out"})]),
+            make_reply("hers is carried on"),
+        ],
+    )
+    # Her very first model call is held, so her turn is running and has asked
+    # for nothing yet when his message lands.
+    agent.llm = GatedLLM(list(agent.llm.replies), hold_from=0)
+    await application.initialize()
+    try:
+        hers = asyncio.create_task(
+            application.process_update(
+                make_update(bot, "clean up the workspace", **in_group(MEMBER))
+            )
+        )
+        await asyncio.wait_for(agent.llm.reached.wait(), timeout=5)
+        his = asyncio.create_task(
+            application.process_update(
+                make_update(bot, "lock down the build", **in_group(OTHER_MEMBER, 2))
+            )
+        )
+        await asyncio.sleep(0.05)  # his message is accepted, and queues behind her turn
+        agent.llm.gate.set()
+        await asyncio.wait_for(asyncio.gather(hers, his), timeout=5)
+
+        alices, bobs = agent.conversation(WHITELISTED_GROUP).pending
+        assert askers_of(application) == {alices.id: {MEMBER}, bobs.id: {OTHER_MEMBER}}
+        ((hers_id, _), (his_id, _)) = step_notes(bot)
+        assert [note["reply_to_message_id"] for _, note in step_notes(bot)] == [1, 2]
+
+        run_hers = approvals(bot)[0]["reply_markup"].inline_keyboard[0][0]
+        await application.process_update(tap(bot, run_hers.callback_data, OWNER))
+    finally:
+        agent.llm.gate.set()
+        await application.shutdown()
+
+    assert "💻 Run Bash (approved)" in edits_to(bot, hers_id)[-1].splitlines()
+    assert "(approved)" not in "\n".join(edits_to(bot, his_id)), "her approval, not on his note"
+    assert "hers is carried on" in texts(bot)
+
+
+async def test_a_slow_turn_end_does_not_rethread_someone_elses_request(config) -> None:
+    """A turn's tail — closing its note, posting its card — runs after it has
+    let go of the chat, so it can still be under way when the next request's
+    turn is over. Bob's turn must not thread Alice's waiting action to his own
+    message meanwhile: her card and her continuation would then quote his
+    request."""
+    config.bot.whitelisted_groups = [str(WHITELISTED_GROUP)]
+    config.bot.always_reply_chats = [str(WHITELISTED_GROUP)]
+    bot = HeldEditBot()
+    application, bot, agent = build(
+        config,
+        [
+            make_reply("", [RISKY_TURN]),
+            make_reply("", [("c2", "run_shell", {"command": "chmod -R 700 workspace/out"})]),
+        ],
+        bot=bot,
+    )
+    await application.initialize()
+    try:
+        hers = asyncio.create_task(
+            application.process_update(
+                make_update(bot, "clean up the workspace", **in_group(MEMBER))
+            )
+        )
+        await asyncio.wait_for(bot.held.wait(), timeout=5)  # her turn is over; her tail is not
+        await application.process_update(
+            make_update(bot, "lock down the build", **in_group(OTHER_MEMBER, 2))
+        )
+        bot.release.set()
+        await asyncio.wait_for(hers, timeout=5)
+    finally:
+        bot.release.set()
+        await application.shutdown()
+
+    alices, bobs = agent.conversation(WHITELISTED_GROUP).pending
+    assert application.bot_data["pending_reply_to"][WHITELISTED_GROUP] == {alices.id: 1, bobs.id: 2}
+    assert askers_of(application) == {alices.id: {MEMBER}, bobs.id: {OTHER_MEMBER}}
+    # Her card was posted by her (slow) tail, with her action alone; his turn's
+    # card carries both.
+    hers_card = next(card for card in approvals(bot) if "chmod" not in card["text"])
+    his_card = next(card for card in approvals(bot) if "chmod" in card["text"])
+    assert (quotes(hers_card), quotes(his_card)) == (1, 2), (
+        "each request's card quotes its own message"
+    )
+
+
+async def test_an_action_is_filed_before_its_note_closes(config) -> None:
+    """Closing the note and posting its card take two round trips to Telegram,
+    and a turn used to file its action only after them. A ``/deny`` typed in
+    that gap — the note already says the turn is waiting — found nothing of
+    the asker's. The action is filed the moment the turn is over."""
+    config.bot.whitelisted_groups = [str(WHITELISTED_GROUP)]
+    config.bot.always_reply_chats = [str(WHITELISTED_GROUP)]
+    bot = HeldEditBot()
+    application, bot, agent = build(
+        config,
+        [make_reply("", [RISKY_TURN]), make_reply("ok, i left it")],
+        bot=bot,
+    )
+    await application.initialize()
+    try:
+        hers = asyncio.create_task(
+            application.process_update(
+                make_update(bot, "clean up the workspace", **in_group(MEMBER))
+            )
+        )
+        await asyncio.wait_for(bot.held.wait(), timeout=5)  # the turn is over; its note is closing
+        await application.process_update(make_update(bot, "/deny", **in_group(MEMBER, 2)))
+        bot.release.set()
+        await asyncio.wait_for(hers, timeout=5)
+    finally:
+        bot.release.set()
+        await application.shutdown()
+
+    assert not agent.conversation(WHITELISTED_GROUP).pending
+    assert "ok, i left it" in texts(bot)
+    assert "nothing of yours" not in texts(bot)
+
+
+class GatedLLM(FakeLLM):
+    """A scripted client that holds a model call open, so the turn is still running.
+
+    Every call from ``hold_from`` on is parked (the second by default — the
+    one after a tool has run). ``reached`` is set once the turn is waiting on
+    the gate, ``stopped`` once the call was cancelled there; setting ``gate``
+    lets the calls finish.
+    """
+
+    def __init__(self, replies: list, hold_from: int = 1) -> None:
+        super().__init__(replies)
+        self.hold_from = hold_from
+        self.gate = asyncio.Event()
+        self.reached = asyncio.Event()
+        self.stopped = asyncio.Event()
+
+    async def complete(self, messages, *, tools=None, on_delta=None):
+        if self.index >= self.hold_from:
+            self.reached.set()
+            try:
+                await self.gate.wait()
+            except asyncio.CancelledError:
+                self.stopped.set()
+                raise
+        return await super().complete(messages, tools=tools, on_delta=on_delta)
+
+
+async def start_slow_turn(
+    config, replies: list, **update_kwargs: Any
+) -> tuple[Any, FakeBot, Agent, asyncio.Task]:
+    """A turn parked on its second model call — what a slow request looks like.
+
+    Returns ``(application, bot, agent, turn)``. ``turn`` is the task processing
+    the message: let the call finish with ``agent.llm.gate.set()`` and await it
+    before shutting the application down.
+    """
+    application, bot, agent = build(config, replies)
+    agent.llm = GatedLLM(list(agent.llm.replies))
+    await application.initialize()
+    turn = asyncio.create_task(
+        application.process_update(make_update(bot, "run echo hi", **update_kwargs))
+    )
+    await asyncio.wait_for(agent.llm.reached.wait(), timeout=5)
+    return application, bot, agent, turn
+
+
+def note_cancel_button(bot: FakeBot) -> Any:
+    """The ✖ button on the live step note (an approval card has buttons too)."""
+    return next(
+        message["reply_markup"].inline_keyboard[0][0]
+        for message in bot.sent
+        if message.get("reply_markup")
+        and message["reply_markup"].inline_keyboard[0][0].callback_data == CB_CANCEL
+    )
+
+
 @pytest.mark.parametrize("via", ["button", "command"])
 async def test_the_cancel_spellings_stop_the_running_turn(config, via) -> None:
     """The tap on ✖ cancel and its /cancel spelling both stop the turn the note
     reports: the model call in flight is cancelled, nothing more is delivered,
     and the chat is told."""
-    gate = asyncio.Event()
-    reached = asyncio.Event()
-    stopped = asyncio.Event()
-
-    class GatedLLM(FakeLLM):
-        """Holds the second model call open so the turn is still running."""
-
-        async def complete(self, messages, *, tools=None, on_delta=None):
-            if self.index >= 1:
-                reached.set()
-                try:
-                    await gate.wait()
-                except asyncio.CancelledError:
-                    stopped.set()
-                    raise
-            return await super().complete(messages, tools=tools, on_delta=on_delta)
-
     application, bot, agent = build(
         config,
         [
@@ -3520,7 +4456,7 @@ async def test_the_cancel_spellings_stop_the_running_turn(config, via) -> None:
     await application.initialize()
     try:
         turn = asyncio.create_task(application.process_update(make_update(bot, "run echo hi")))
-        await asyncio.wait_for(reached.wait(), timeout=5)
+        await asyncio.wait_for(agent.llm.reached.wait(), timeout=5)
         if via == "button":
             cancel = next(
                 message["reply_markup"].inline_keyboard[0][0]
@@ -3532,7 +4468,7 @@ async def test_the_cancel_spellings_stop_the_running_turn(config, via) -> None:
             await application.process_update(make_update(bot, "/cancel", message_id=2))
         await asyncio.wait_for(turn, timeout=5)
     finally:
-        gate.set()
+        agent.llm.gate.set()
         await application.shutdown()
 
     assert "cancelled" in texts(bot).lower()
@@ -3542,7 +4478,160 @@ async def test_the_cancel_spellings_stop_the_running_turn(config, via) -> None:
     # The model call itself has to stop, not just the delivery of its answer:
     # a turn that is abandoned mid-await keeps running — and running tools —
     # behind a chat that has already been told the request was cancelled.
-    assert stopped.is_set(), "the in-flight model call was left running"
+    assert agent.llm.stopped.is_set(), "the in-flight model call was left running"
+
+
+@pytest.mark.parametrize("via", ["button", "command"])
+async def test_the_sender_can_stop_their_own_running_turn(config, via) -> None:
+    """✖ cancel and /cancel answer to whoever sent the message, not only to the
+    owner. In a whitelisted group a member could only watch their own request
+    run, with the button on its note refusing them."""
+    config.bot.whitelisted_groups = [str(WHITELISTED_GROUP)]
+    config.bot.always_reply_chats = [str(WHITELISTED_GROUP)]
+    application, bot, agent, turn = await start_slow_turn(
+        config,
+        [
+            make_reply("", [("c1", "run_shell", {"command": "echo hi"})]),
+            make_reply("never sent"),
+        ],
+        **in_group(MEMBER),
+    )
+    try:
+        if via == "button":
+            await application.process_update(
+                tap(bot, note_cancel_button(bot).callback_data, MEMBER)
+            )
+        else:
+            await application.process_update(make_update(bot, "/cancel", **in_group(MEMBER, 2)))
+        await asyncio.wait_for(turn, timeout=5)
+    finally:
+        agent.llm.gate.set()
+        await application.shutdown()
+
+    assert "✖ cancelled" in texts(bot)
+    assert "never sent" not in texts(bot)
+    assert agent.llm.stopped.is_set(), "the in-flight model call was left running"
+
+
+@pytest.mark.parametrize("via", ["button", "command"])
+async def test_another_member_cannot_stop_someone_elses_turn(config, via) -> None:
+    """A member with no hand in the turn — neither its sender nor the owner —
+    cannot stop it. The refusal names the rule, and the turn runs to its end."""
+    config.bot.whitelisted_groups = [str(WHITELISTED_GROUP)]
+    config.bot.always_reply_chats = [str(WHITELISTED_GROUP)]
+    application, bot, agent, turn = await start_slow_turn(
+        config,
+        [
+            make_reply("", [("c1", "run_shell", {"command": "echo hi"})]),
+            make_reply("all done"),
+        ],
+        **in_group(MEMBER),
+    )
+    try:
+        if via == "button":
+            await application.process_update(
+                tap(bot, note_cancel_button(bot).callback_data, OTHER_MEMBER)
+            )
+        else:
+            await application.process_update(
+                make_update(bot, "/cancel", **in_group(OTHER_MEMBER, 2))
+            )
+        assert not turn.done(), "a refused cancel must leave the turn running"
+        agent.llm.gate.set()
+        await asyncio.wait_for(turn, timeout=5)
+    finally:
+        agent.llm.gate.set()
+        await application.shutdown()
+
+    assert "all done" in texts(bot), "the turn must have run to its end"
+    assert "✖ cancelled" not in texts(bot)
+    refused_by = toast_texts(bot) if via == "button" else texts(bot)
+    assert "only the person who asked or the owner can cancel a running request" in refused_by
+
+
+async def test_the_owner_can_stop_a_members_turn(config) -> None:
+    """Positive control: opening ✖ cancel to the sender did not close it to
+    the owner, who may stop anyone's request."""
+    config.bot.whitelisted_groups = [str(WHITELISTED_GROUP)]
+    config.bot.always_reply_chats = [str(WHITELISTED_GROUP)]
+    application, bot, agent, turn = await start_slow_turn(
+        config,
+        [
+            make_reply("", [("c1", "run_shell", {"command": "echo hi"})]),
+            make_reply("never sent"),
+        ],
+        **in_group(MEMBER),
+    )
+    try:
+        await application.process_update(tap(bot, note_cancel_button(bot).callback_data, OWNER))
+        await asyncio.wait_for(turn, timeout=5)
+    finally:
+        agent.llm.gate.set()
+        await application.shutdown()
+
+    assert "✖ cancelled" in texts(bot)
+    assert "never sent" not in texts(bot)
+    assert agent.llm.stopped.is_set()
+
+
+@pytest.mark.parametrize("via", ["button", "command"])
+async def test_the_asker_can_still_stop_a_turn_the_owner_resumed(config, via) -> None:
+    """The owner runs the first action and the model carries on with the
+    request. It is still the asker's request: they can stop it."""
+    config.bot.whitelisted_groups = [str(WHITELISTED_GROUP)]
+    config.bot.always_reply_chats = [str(WHITELISTED_GROUP)]
+    application, bot, agent = build(
+        config,
+        [make_reply("", [RISKY_TURN]), make_reply("never sent")],
+    )
+    # The continuation the owner's tap starts is the second model call.
+    agent.llm = GatedLLM(list(agent.llm.replies))
+    await application.initialize()
+    try:
+        await application.process_update(
+            make_update(bot, "clean up the workspace", **in_group(MEMBER))
+        )
+        run_it = approvals(bot)[0]["reply_markup"].inline_keyboard[0][0]
+        resuming = asyncio.create_task(
+            application.process_update(tap(bot, run_it.callback_data, OWNER))
+        )
+        await asyncio.wait_for(agent.llm.reached.wait(), timeout=5)
+        if via == "button":
+            await application.process_update(
+                tap(bot, note_cancel_button(bot).callback_data, MEMBER)
+            )
+        else:
+            await application.process_update(make_update(bot, "/cancel", **in_group(MEMBER, 2)))
+        await asyncio.wait_for(resuming, timeout=5)
+    finally:
+        agent.llm.gate.set()
+        await application.shutdown()
+
+    assert "✖ cancelled" in texts(bot)
+    assert "never sent" not in texts(bot)
+    assert agent.llm.stopped.is_set(), "the model call the owner resumed was left running"
+
+
+@pytest.mark.parametrize("via", ["button", "command"])
+async def test_a_members_cancel_on_an_idle_chat_says_so(config, via) -> None:
+    """With nothing running there is nothing to refuse: a member is told the
+    chat is idle — the owner's answer — not that they lack the standing."""
+    config.bot.whitelisted_groups = [str(WHITELISTED_GROUP)]
+    config.bot.always_reply_chats = [str(WHITELISTED_GROUP)]
+    application, bot, _ = build(config, [])
+    await application.initialize()
+    try:
+        if via == "button":
+            await application.process_update(tap(bot, CB_CANCEL, MEMBER))
+        else:
+            await application.process_update(make_update(bot, "/cancel", **in_group(MEMBER)))
+    finally:
+        await application.shutdown()
+
+    if via == "button":
+        assert "nothing is running here" in toast_texts(bot)
+    else:
+        assert "nothing is running here" in texts(bot)
 
 
 @pytest.mark.parametrize("via", ["button", "command"])

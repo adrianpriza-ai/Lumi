@@ -143,6 +143,55 @@ always_reply_chats = ["-1001234567890"]
 Watch the tools when you whitelist a group: every member of that group can
 then reach the bot's shell and files through it.
 
+### Who runs a waiting action, and who cancels it
+
+A tool call that needs confirmation — a `run_shell` command in the
+**confirm** tier, an MCP script, a protected write — pauses the turn and
+posts one card with a run and a cancel button per action. The two buttons
+are not gated the same way:
+
+- **Run** (`run it`, `run all`, `/approve`) is the owner's alone, whoever
+  asked. A whitelisted user can raise an action but can never answer for
+  it; the tap is refused.
+- **Cancel** (`cancel`, `cancel all`, `/deny`) is the owner's *or* the
+  asker's. Whoever sent the message that raised the action may withdraw
+  it. Nobody else in the room can — another member's tap is refused.
+
+A running turn follows the same split: the ✖ button on the steps note, and
+`/cancel`, stop the turn for the owner or for the person whose message
+started it.
+
+The asker is the Telegram user id of the message the action came from,
+kept in memory beside the action — nothing the model or a tool writes can
+set it. A turn resumed by an approval stays the asker's, so they can still
+cancel it and anything it raises next. An action with no recorded asker is
+the owner's alone to cancel, and so is one nobody's id matches.
+
+`cancel all` means all of *yours*: from someone with one action on a card
+holding another person's, it cancels theirs and the rest is drawn back on
+the card. `/deny` from a whitelisted user withdraws the oldest action of
+theirs, and says so when none is.
+
+### Which note is whose
+
+In a group, everything the bot sends for a request is a reply to the message
+that asked for it: the live step note above the answer, the answer itself, the
+approval card, files. Two people can be talking to the bot at once, and each
+note quotes its own request, so the room can see which is which — and whose
+✖ it is that a note offers. A private chat gets no quotes; one person is
+talking there.
+
+The step note is pointed at the asker's message by hand, because it is sent
+straight to the chat rather than through the library's reply shortcut. If
+Telegram refuses the quote — the message was deleted while the turn ran — the
+note still goes out, without it.
+
+A request keeps its own note while it waits for an approval. Several can be
+waiting in one room, and the decision — and whatever follows it — is written
+onto the note of the request it answers, never onto the note of whoever
+paused most recently. And with the step list switched off in the meantime
+(`/reasoning off`), an approval draws nothing more into the old note.
+
 ## Arriving in a group
 
 Adding the bot to a group produces two events, and the bot answers neither:

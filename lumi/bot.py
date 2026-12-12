@@ -130,6 +130,9 @@ itself stays in my head; the note only shows the steps.
 <code>/doctor</code> — diagnose the whole setup
 
 dangerous commands ask for confirmation first. i can't delete that, on purpose.
+running one is the owner's call; cancelling it is not — if you asked for it, the
+card's cancel button or <code>/deny</code> takes it back, and ✖ cancel or
+<code>/cancel</code> stops your own running request.
 dropping saved facts, clearing this conversation and reloading are owner-only —
 they live in <code>/own_help</code> with the rest of the owner commands.
 """
@@ -159,8 +162,15 @@ OWNER_HELP_TEXT = """\
 NOT_AUTHORISED = "this bot is private. your id is not whitelisted."
 NOT_OWNER = "only the owner can manage the whitelist."
 NOT_OWNER_SENSITIVE = "only the owner can see that."
-NOT_OWNER_APPROVAL = "only the owner can approve or deny a pending action."
-NOT_OWNER_CANCEL = "only the owner can cancel a running request."
+#: Running a waiting action is the owner's decision alone. Taking one back is
+#: not: whoever asked for it may withdraw it — their own, nobody else's — and
+#: may stop the turn they started, exactly as the owner can. A whitelisted
+#: user could raise an approval they then had no way to retract.
+NOT_OWNER_APPROVAL = "only the owner can approve a pending action."
+NOT_ASKER_CANCEL = "only the person who asked or the owner can cancel this."
+NOT_ASKER_CANCEL_TURN = "only the person who asked or the owner can cancel a running request."
+#: What a non-owner's cancel comes to when nothing waiting is theirs.
+NOTHING_OF_YOURS = "nothing of yours is waiting for approval."
 #: /forget, /reset and /reload. These change what the bot remembers — a chat's
 #: saved facts, its transcript, its loaded state — and the policy is that only
 #: the owner does that, matching docs/policy/policy.md ("only the account ID
@@ -695,6 +705,22 @@ def _is_service_message(message: Any) -> bool:
 def _is_group(chat: Any) -> bool:
     """Whether *chat* is a group or supergroup (as opposed to a private chat)."""
     return chat is not None and chat.type in (Chat.GROUP, Chat.SUPERGROUP)
+
+
+def _reply_target(update: Update) -> int | None:
+    """The message a turn's step note should reply to: the asker's, in a room.
+
+    The Telegram library already quotes the request under everything a handler
+    replies with — ``Message.reply_text`` quotes outside private chats and not
+    inside them — but the step note is sent straight to the chat, so it was the
+    one bot message in a group that did not say whose request it belonged to.
+    This is the library's own rule, applied to that note: a private chat gets
+    ``None``, because one person is talking and a quote on every note is chrome.
+    """
+    message = update.effective_message
+    if message is None or not _is_group(update.effective_chat):
+        return None
+    return message.message_id
 
 
 def _should_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, config: Config) -> bool:
@@ -1417,6 +1443,89 @@ def approval_keyboard(actions: list[PendingAction]) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
+def _withdrawable(
+    pending: list[PendingAction],
+    askers: dict[str, frozenset[int]],
+    user_id: int | None,
+    action_id: str | None,
+) -> list[str]:
+    """What a non-owner's cancel resolves to: the actions *they* asked for.
+
+    * ``None`` is ``/deny`` — the oldest question, so the oldest of theirs
+      that has not expired. An expired one is not waiting on anybody; picking
+      it would settle it, answer "that request expired", and leave the next of
+      theirs up, so the same ``/deny`` withdrew nothing.
+    * ``CB_ALL`` is the card's ``cancel all``, which for them means all of
+      theirs; the rest of the card is left for its own askers and the owner.
+    * A single id is theirs to cancel, or nobody's.
+
+    Only ``/deny`` picks, so only it skips the expired ones. An id or
+    ``cancel all`` names requests the asker chose, and an expired one is still
+    theirs to cancel: the agent then answers that it expired. Filtering those
+    two as well would turn their own tap into a refusal — ``nothing of
+    theirs``, or worse ``only the person who asked`` — for a request that is
+    still on the card.
+
+    An action with no entry is nobody's: it was not raised by a turn the bot
+    saw a sender for, so only the owner may withdraw it. A *user_id* of
+    ``None`` — no sender on the update — matches nothing for the same reason.
+    """
+    theirs = [action for action in pending if user_id in askers.get(action.id, ())]
+    if action_id is None:
+        return [action.id for action in theirs if not action.expired()][:1]
+    mine = [action.id for action in theirs]
+    if action_id != CB_ALL:
+        return [action_id] if action_id in mine else []
+    return mine
+
+
+def _record_raised(
+    per_action: dict[Any, dict[Any, Any]],
+    chat_id: int | str,
+    pending: list[PendingAction],
+    before: dict[str, PendingAction],
+    value: Any,
+) -> None:
+    """File *value* against every action this turn raised, under the chat.
+
+    ``pending_askers`` and ``pending_feed`` are written through this. Both
+    describe the request an action came from — who asked for it, and the step
+    note that reports it — so both are kept per action: a room can hold several
+    waiting requests at once, and each keeps its own.
+
+    An action still waiting from an earlier turn keeps what it was filed with.
+    The objects are compared, not the ids: a backend that numbers its tool
+    calls ``call_0`` afresh on every turn hands a new action the id of a
+    resolved one, and an id-keyed ``setdefault`` would leave it wearing the
+    previous asker — who could then cancel a request they never made.
+    """
+    entries = per_action.setdefault(chat_id, {})
+    for action in pending:
+        if before.get(action.id) is not action:
+            entries[action.id] = value
+
+
+def _forget_resolved(
+    per_action: dict[Any, dict[Any, Any]], chat_id: int | str, live: set[str]
+) -> None:
+    """Drop a chat's per-action entries for actions that are no longer pending.
+
+    ``pending_reply_to``, ``pending_askers`` and ``pending_feed`` are keyed by
+    action id and only popped in ``_resolve`` and ``/reset`` — an approval the
+    owner never answered expires on the agent's side (its TTL, cancelled with
+    no tap) and so leaves its entries behind. The next turn reconciles all
+    three against what is actually still waiting; ids the agent no longer
+    holds go, the rest survive.
+    """
+    entries = per_action.get(chat_id)
+    if not entries:
+        return
+    for action_id in [aid for aid in entries if aid not in live]:
+        entries.pop(action_id, None)
+    if not entries:
+        per_action.pop(chat_id, None)
+
+
 # --------------------------------------------------------------------------- #
 # Step feed (live progress)
 # --------------------------------------------------------------------------- #
@@ -1520,13 +1629,21 @@ class StepFeed:
 
     When a tool needs approval the turn pauses. The feed is stored per-chat so
     ``_resolve`` can retrieve it, annotate the pending step line with
-    ``(approved)`` or ``(canceled)``, and continue adding steps to the same
+    ``(approved)`` or ``(canceled)``, and continue adding steps to that same
     message rather than opening a fresh one.
+
+    In a group the note is sent as a reply to the message that asked — see
+    :func:`_reply_target`. Several people can be talking to the bot at once,
+    and the answer already quotes its own request, so the note above it says
+    whose it is the same way.
     """
 
-    def __init__(self, bot: Any, chat_id: int | str) -> None:
+    def __init__(self, bot: Any, chat_id: int | str, reply_to: int | None = None) -> None:
         self._bot = bot
         self._chat_id = chat_id
+        #: The message the note is a reply to: the asker's. ``None`` sends it
+        #: as a plain message, which is what a private chat gets.
+        self._reply_to = reply_to
         self._steps: list[str] = []
         self._message: Any = None
         #: Whether the turn is still running — and so whether the note offers
@@ -1676,13 +1793,34 @@ class StepFeed:
             self._message = sent
 
     async def _send(self, text: str) -> Any:
-        """Best effort: a progress message must never fail the turn it reports."""
+        """Best effort: a progress message must never fail the turn it reports.
+
+        A reply to the asker's message when there is one to reply to. If
+        Telegram refuses that — the message was deleted while the turn ran —
+        the note still goes out, unquoted: losing the quote costs a little
+        context, losing the note costs the turn its ✖ button.
+        """
+        markup = self._cancel_markup()
+        target: dict[str, Any] = (
+            {"reply_to_message_id": self._reply_to} if self._reply_to is not None else {}
+        )
         try:
+            if target:
+                try:
+                    return await self._bot.send_message(
+                        chat_id=self._chat_id,
+                        text=text,
+                        parse_mode=ParseMode.HTML,
+                        **target,
+                        **markup,
+                    )
+                except BadRequest as exc:
+                    log.debug("could not quote the asker's message, sending a plain note: %s", exc)
             return await self._bot.send_message(
                 chat_id=self._chat_id,
                 text=text,
                 parse_mode=ParseMode.HTML,
-                **self._cancel_markup(),
+                **markup,
             )
         except (Forbidden, TelegramError) as exc:
             log.debug("could not send a step message: %s", exc)
@@ -2089,7 +2227,7 @@ def build_handlers(config: Config) -> list[Any]:
         caller with no use for it lets this build one.
         """
         if feed is None and config.llm.show_reasoning:
-            feed = StepFeed(context.bot, chat_of(update))
+            feed = StepFeed(context.bot, chat_of(update), reply_to=reply_to_message_id)
 
         async def _on_message(text: str) -> None:
             await reply(
@@ -2814,6 +2952,7 @@ def build_handlers(config: Config) -> list[Any]:
         chat_id = chat_of(update)
         agent.reset(chat_id)
         context.bot_data.get("pending_reply_to", {}).pop(chat_id, None)
+        context.bot_data.get("pending_askers", {}).pop(chat_id, None)
         context.bot_data.get("pending_feed", {}).pop(chat_id, None)
         history: History = context.application.bot_data["history"]
         if history.clear(chat_id):
@@ -2837,11 +2976,11 @@ def build_handlers(config: Config) -> list[Any]:
             await _resolve(update, context, approved=True)
 
     async def deny(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """``/deny``: the owner answers the oldest question, a whitelisted user
+        withdraws the oldest of their own. ``_resolve`` tells the two apart, and
+        does it under the chat lock so the decision is made on the same queue it
+        acts on."""
         if not await authorised(update):
-            return
-        user = update.effective_user
-        if user is None or not _is_owner(user, config):
-            await reply(update, NOT_OWNER_APPROVAL)
             return
         async with _chat_lock(context, chat_of(update)):
             await _resolve(update, context, approved=False)
@@ -2849,10 +2988,6 @@ def build_handlers(config: Config) -> list[Any]:
     async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """The ✖ cancel button as text, for a client where it does not reach."""
         if not await authorised(update):
-            return
-        user = update.effective_user
-        if user is None or not _is_owner(user, config):
-            await reply(update, NOT_OWNER_CANCEL)
             return
         await _cancel_turn(update, context)
 
@@ -2982,10 +3117,16 @@ def build_handlers(config: Config) -> list[Any]:
         turn tells an owner's cancel from the process shutting down; the
         teardown — sealing dangling tool calls, closing the note, telling the
         chat — happens in ``_run_turn``, where the turn's state lives.
+
+        The owner may stop any turn. Anyone else may stop only one they asked
+        for — ``turn_askers`` holds, beside the task, who that is — so the
+        registry is read before anything is popped: a refused tap must leave the
+        running turn registered.
         """
         chat_id = chat_of(update)
         query = update.callback_query
-        turn = context.bot_data.get("running_turns", {}).pop(chat_id, None)
+        running: dict[Any, asyncio.Task[Any]] = context.bot_data.get("running_turns", {})
+        turn = running.get(chat_id)
         if turn is None or turn.done():
             # A button tap answers on the button; /cancel answers in the chat.
             if query is None:
@@ -2993,6 +3134,15 @@ def build_handlers(config: Config) -> list[Any]:
             else:
                 await _toast(query, "nothing is running here", show_alert=True)
             return
+        user = update.effective_user
+        askers: frozenset[int] = context.bot_data.get("turn_askers", {}).get(chat_id, frozenset())
+        if user is None or not (_is_owner(user, config) or user.id in askers):
+            if query is None:
+                await reply(update, NOT_ASKER_CANCEL_TURN)
+            else:
+                await _toast(query, NOT_ASKER_CANCEL_TURN, show_alert=True)
+            return
+        running.pop(chat_id, None)
         turn.cancel()
         if query is not None:
             await _toast(query, "cancelling…")
@@ -3007,28 +3157,53 @@ def build_handlers(config: Config) -> list[Any]:
         if user is None or not _is_allowed(user, config, update.effective_chat):
             await _toast(query, "not authorised", show_alert=True)
             return
-        # ``_is_allowed`` decides who may *talk* to the bot (whitelisted users
-        # and every member of a whitelisted group included). Approval is a
-        # separate, owner-reserved decision, so it re-checks ``_is_owner`` —
-        # otherwise the confirm tap gives no separation of duty at all.
         data = query.data or ""
         if data == CB_CANCEL:
-            # Stopping a turn is an owner decision too, but it is not an
-            # approval; say which one was refused.
-            if not _is_owner(user, config):
-                await _toast(query, NOT_OWNER_CANCEL, show_alert=True)
-                return
+            # Stopping a turn is checked inside _cancel_turn: the owner, or
+            # whoever asked for the turn that is running.
             await _cancel_turn(update, context)
             return
-        if not _is_owner(user, config):
-            await _toast(query, NOT_OWNER_APPROVAL, show_alert=True)
-            return
+        # ``_is_allowed`` decides who may *talk* to the bot (whitelisted users
+        # and every member of a whitelisted group included). Running an action
+        # is a separate, owner-reserved decision, so ``run`` re-checks
+        # ``_is_owner`` — otherwise the confirm tap gives no separation of duty
+        # at all. Cancelling is not reserved: whoever asked for an action may
+        # take it back, and _resolve decides who that was.
         approved = data.startswith(CB_OK)
         action_id = data[len(CB_OK) :] if approved else data[len(CB_NO) :]
         if not action_id:
             await _toast(query, "malformed button", show_alert=True)
             return
-        await _toast(query, "ok")
+        note = "ok"
+        if not _is_owner(user, config):
+            if approved:
+                await _toast(query, NOT_OWNER_APPROVAL, show_alert=True)
+                return
+            # Decided here, before the tap is answered: Telegram answers a
+            # callback once, so a refusal sent after "ok" is never shown. This
+            # is the snapshot; _resolve re-checks it under the chat lock, on
+            # the queue it actually acts on.
+            chat_id = chat_of(update)
+            live = agent_of(context).conversation_state(chat_id)
+            pending = live.pending if live is not None else []
+            mine = _withdrawable(
+                pending,
+                context.bot_data.get("pending_askers", {}).get(chat_id, {}),
+                user.id,
+                action_id,
+            )
+            # Only what is still waiting can be refused. A card keeps its
+            # buttons after one of its actions was settled by command, and on
+            # that stale button its own asker has nothing to be refused.
+            waiting = pending if action_id == CB_ALL else [a for a in pending if a.id == action_id]
+            if waiting and not mine:
+                await _toast(query, NOT_ASKER_CANCEL, show_alert=True)
+                return
+            if action_id == CB_ALL and len(mine) < len(pending):
+                # ``cancel all`` from someone with one action on a card holding
+                # another person's: theirs go, the rest stay on the card.
+                note = "cancelled the ones you asked for"
+        await _toast(query, note)
         async with _chat_lock(context, chat_of(update)):
             await _resolve(update, context, approved=approved, action_id=action_id)
 
@@ -3223,8 +3398,13 @@ def build_handlers(config: Config) -> list[Any]:
         chat_id: int | str,
         work: Any,
         feed: StepFeed | None,
+        askers: frozenset[int],
     ) -> tuple[bool, Any]:
         """Run one agent coroutine with the note's cancel button able to stop it.
+
+        *askers* is who the turn is for: the user whose message started it, or
+        — when an approval resumed it — everyone who asked for the actions the
+        approval answered. ``✖ cancel`` checks a non-owner's tap against it.
 
         Returns ``(cancelled, result)``. A cancelled turn is already torn down
         here — dangling tool calls sealed, note closed, chat told — so the
@@ -3234,6 +3414,8 @@ def build_handlers(config: Config) -> list[Any]:
         turn = asyncio.create_task(work)
         running: dict[Any, asyncio.Task[Any]] = context.bot_data.setdefault("running_turns", {})
         running[chat_id] = turn
+        turn_askers: dict[Any, frozenset[int]] = context.bot_data.setdefault("turn_askers", {})
+        turn_askers[chat_id] = askers
 
         async def stop() -> None:
             """Cancel the work and wait until it has actually stopped.
@@ -3263,10 +3445,13 @@ def build_handlers(config: Config) -> list[Any]:
             await reply(update, "✖ cancelled")
             return True, None
         finally:
-            # Only ever remove this turn's own entry: a cancel has usually
-            # taken it already, and a stale pop must not unsaddle a later turn.
+            # Only ever remove this turn's own entries: a cancel has usually
+            # taken the task already, and a stale pop must not unsaddle a later
+            # turn.
             if running.get(chat_id) is turn:
                 running.pop(chat_id, None)
+            if turn_askers.get(chat_id) is askers:
+                turn_askers.pop(chat_id, None)
 
     async def run_agent(
         update: Update,
@@ -3278,7 +3463,18 @@ def build_handlers(config: Config) -> list[Any]:
     ) -> None:
         agent = agent_of(context)
         chat_id = chat_of(update)
-        feed = StepFeed(context.bot, chat_id) if config.llm.show_reasoning else None
+        user = update.effective_user
+        # Who the turn is for: the sender. It is what ✖ cancel will hold a
+        # non-owner's tap against, and what every action the turn raises is
+        # credited to, so they can withdraw what they asked for.
+        askers = frozenset({user.id}) if user is not None else frozenset()
+        # In a room the note replies to the asker's message, the way the answer
+        # under it does, so it is plain whose request it belongs to.
+        feed = (
+            StepFeed(context.bot, chat_id, reply_to=_reply_target(update))
+            if config.llm.show_reasoning
+            else None
+        )
         hooks = hooks_for(update, context, feed=feed)
         # If this message is a reply, the message it quotes goes in front of
         # the text — see _quoted_prefix: it is the only place that quote can
@@ -3287,7 +3483,56 @@ def build_handlers(config: Config) -> list[Any]:
         # in the quote is content the model can see, not "(a photo with no
         # text)".
         text = _quoted_prefix(update.effective_message, await _chain_media(update, context)) + text
+
+        def file_raised() -> None:
+            """File what this turn raised, before the chat is let go.
+
+            All three per-action maps are reconciled against what is actually
+            still waiting: what survivors were filed with is kept, and the
+            actions this turn raised are filed with this turn's thread, sender
+            and step note. So _resolve annotates the note of the request it
+            answers — never the note of a later request paused in the same
+            room — and the sender is who may withdraw the action. Only what
+            this turn raised is written, so a tail of an earlier turn that is
+            still closing its note cannot be mixed up with it.
+            """
+            still_pending = {action.id for action in agent.conversation(chat_id).pending}
+            for registry in ("pending_reply_to", "pending_askers", "pending_feed"):
+                _forget_resolved(context.bot_data.get(registry, {}), chat_id, still_pending)
+            if not result.pending:
+                return
+            if update.effective_message is not None:
+                _record_raised(
+                    context.bot_data.setdefault("pending_reply_to", {}),
+                    chat_id,
+                    result.pending,
+                    before,
+                    update.effective_message.message_id,
+                )
+            _record_raised(
+                context.bot_data.setdefault("pending_askers", {}),
+                chat_id,
+                result.pending,
+                before,
+                askers,
+            )
+            if feed is not None:
+                _record_raised(
+                    context.bot_data.setdefault("pending_feed", {}),
+                    chat_id,
+                    result.pending,
+                    before,
+                    feed,
+                )
+
         async with _chat_lock(context, chat_id), _Typing(context.bot, chat_id):
+            # What was already waiting when this turn starts. It has to be read
+            # here, under the chat lock: a message that queued behind a running
+            # turn would otherwise snapshot the queue as it stood on arrival,
+            # before that turn paused, and file the action it raised in between
+            # as this turn's own — under this sender's name.
+            live = agent.conversation_state(chat_id)
+            before = {action.id: action for action in live.pending} if live is not None else {}
             try:
                 cancelled, result = await _run_turn(
                     update,
@@ -3301,6 +3546,7 @@ def build_handlers(config: Config) -> list[Any]:
                         hooks=hooks,
                     ),
                     feed,
+                    askers,
                 )
                 if cancelled:
                     return
@@ -3310,35 +3556,13 @@ def build_handlers(config: Config) -> list[Any]:
                 if feed is not None:
                     await feed.finish()
                 return
+            # Still under the lock, so the chat is never let go with an action
+            # waiting that is not filed yet. Closing the note and posting the
+            # card take two round trips to Telegram; a /deny or /approve typed
+            # in that time would otherwise find nothing of the asker's, and
+            # resume the turn as nobody's.
+            file_raised()
         await _settle_feed(feed, result)
-        # The origins below are keyed by pending action id and only popped in
-        # _resolve and /reset — an approval the owner never answered expires on
-        # the agent's side (its TTL, cancelled with no tap) and so left its
-        # entry behind until the chat was reset. Reconcile every turn against
-        # what is actually still waiting: ids the agent no longer holds are
-        # dropped, entries for actions still pending survive, and re-recording
-        # below keeps the original message id for those.
-        still_pending = {action.id for action in agent.conversation(chat_id).pending}
-        reply_origins: dict[int | str, dict[str, int]] = context.bot_data.get(
-            "pending_reply_to", {}
-        )
-        chat_origins = reply_origins.get(chat_id)
-        if chat_origins:
-            for stale_id in [aid for aid in chat_origins if aid not in still_pending]:
-                chat_origins.pop(stale_id)
-            if not chat_origins:
-                reply_origins.pop(chat_id, None)
-        if result.pending and update.effective_message is not None:
-            origins = context.bot_data.setdefault("pending_reply_to", {})
-            chat_origins = origins.setdefault(chat_id, {})
-            for action in result.pending:
-                chat_origins.setdefault(action.id, update.effective_message.message_id)
-        # Stash the feed so _resolve can annotate the pending step in-place
-        # instead of opening a fresh step message for the continuation.
-        if result.pending and feed is not None:
-            context.bot_data.setdefault("pending_feed", {})[chat_id] = feed
-        elif feed is not None:
-            context.bot_data.setdefault("pending_feed", {}).pop(chat_id, None)
         await deliver(update, result, config)
 
     async def _resolve(
@@ -3350,18 +3574,40 @@ def build_handlers(config: Config) -> list[Any]:
     ) -> None:
         agent = agent_of(context)
         chat_id = chat_of(update)
-        # ``None`` is /approve (the oldest question); CB_ALL is the card's bulk
-        # row, which answers everything still on it.
-        if action_id is None or action_id == CB_ALL:
-            pending = agent.conversation(chat_id).pending
-            if not pending:
-                await reply(update, "nothing is waiting for approval.")
-                return
-            action_ids = (
-                [action.id for action in pending] if action_id == CB_ALL else [pending[0].id]
-            )
+        user = update.effective_user
+        asker_map: dict[int | str, dict[str, frozenset[int]]] = context.bot_data.get(
+            "pending_askers", {}
+        )
+        chat_askers = asker_map.get(chat_id, {})
+        pending = agent.conversation(chat_id).pending
+        # The owner answers any of it: ``None`` is /approve and /deny (the
+        # oldest question), CB_ALL is the card's bulk row, which answers
+        # everything still on it, and a single id is one button. Anyone else
+        # may only cancel — never run — and only what they asked for, so their
+        # request is narrowed to that or to nothing. Decided under the chat
+        # lock (the callers hold it), on the queue settled below.
+        by_asker = False
+        if approved or (user is not None and _is_owner(user, config)):
+            if action_id is None or action_id == CB_ALL:
+                if not pending:
+                    await reply(update, "nothing is waiting for approval.")
+                    return
+                action_ids = (
+                    [action.id for action in pending] if action_id == CB_ALL else [pending[0].id]
+                )
+            else:
+                action_ids = [action_id]
         else:
-            action_ids = [action_id]
+            by_asker = True
+            action_ids = _withdrawable(pending, chat_askers, getattr(user, "id", None), action_id)
+            if not action_ids:
+                await reply(update, NOTHING_OF_YOURS)
+                return
+        before = {action.id: action for action in pending}
+        # The continuation serves the actions just answered, so it belongs to
+        # everyone who asked for them: each can still stop it with ✖ cancel,
+        # and whatever it raises anew is credited to them.
+        askers = frozenset().union(*(chat_askers.get(aid, frozenset()) for aid in action_ids))
 
         reply_origins: dict[int | str, dict[str, int]] = context.bot_data.get(
             "pending_reply_to", {}
@@ -3373,20 +3619,30 @@ def build_handlers(config: Config) -> list[Any]:
 
         outcome_suffix = "(approved)" if approved else "(canceled)"
 
-        # Retrieve the step feed from the paused turn so we can annotate the
-        # pending step line in-place and continue adding steps to that same
-        # message rather than opening a fresh one.
-        pending_feeds: dict[Any, StepFeed] = context.bot_data.get("pending_feed", {})
-        feed: StepFeed | None = pending_feeds.pop(chat_id, None)
+        # The notes the paused turns left for these actions, if they left any.
+        # Keyed by action rather than by chat: another member's turn may have
+        # paused in the same room since, and writing this decision onto *their*
+        # note would say their request was the one answered. Each note takes its
+        # own request's outcome; the first carries the continuation's steps.
+        pending_feeds: dict[Any, dict[str, StepFeed]] = context.bot_data.get("pending_feed", {})
+        chat_feeds = pending_feeds.get(chat_id, {})
+        notes = [chat_feeds.pop(aid) for aid in action_ids if aid in chat_feeds]
+        # None is taken with the step list off. The owner asked not to see
+        # steps; the continuation used to go on drawing into the paused note
+        # regardless, ✖ button included.
+        feed: StepFeed | None = notes[0] if notes and config.llm.show_reasoning else None
 
-        if feed is not None and config.llm.show_reasoning:
-            # Annotate the last step (the one that triggered the prompt) with
-            # the owner's decision, then keep using the same message below.
-            await feed.mark_outcome(outcome_suffix)
+        if feed is not None:
+            # Annotate the step that triggered the prompt with the decision,
+            # then keep using the same message below.
+            for note in notes:
+                await note.mark_outcome(outcome_suffix)
         elif config.llm.show_reasoning:
-            # No stashed feed (e.g. /approve typed without a prior inline turn):
-            # start a fresh step message for the continuation.
-            feed = StepFeed(context.bot, chat_id)
+            # No stashed note (e.g. /approve typed without a prior inline turn,
+            # or a request that ran with the step list off): start a fresh step
+            # message for the continuation, on the thread the answers go out
+            # on — the requester's original message.
+            feed = StepFeed(context.bot, chat_id, reply_to=reply_to_message_id)
 
         # Remove the buttons from the approval card and replace it with a
         # one-line status so it is clear the decision was recorded.
@@ -3405,6 +3661,7 @@ def build_handlers(config: Config) -> list[Any]:
                         chat_id,
                         action_ids,
                         approved,
+                        declined_by_asker=by_asker,
                         hooks=hooks_for(
                             update,
                             context,
@@ -3413,6 +3670,7 @@ def build_handlers(config: Config) -> list[Any]:
                         ),
                     ),
                     feed,
+                    askers,
                 )
                 if cancelled:
                     return
@@ -3433,18 +3691,37 @@ def build_handlers(config: Config) -> list[Any]:
         for aid in action_ids:
             if aid not in remaining_ids:
                 chat_origins.pop(aid, None)
+                chat_askers.pop(aid, None)
         if reply_to_message_id is not None:
-            for action in result.pending:
-                chat_origins.setdefault(action.id, reply_to_message_id)
+            # What the continuation raised goes out on the same thread. Only
+            # what it raised: a request still waiting from someone else keeps
+            # its own, even if the turn that paused on it has not finished
+            # filing it yet.
+            _record_raised(reply_origins, chat_id, result.pending, before, reply_to_message_id)
         if not chat_origins:
             reply_origins.pop(chat_id, None)
+        if result.pending:
+            # Raised by the continuation: its askers' and its note. Survivors
+            # from earlier requests keep theirs (_record_raised compares the
+            # objects), so a note is only ever continued for what it reports.
+            _record_raised(
+                context.bot_data.setdefault("pending_askers", {}),
+                chat_id,
+                result.pending,
+                before,
+                askers,
+            )
+            if feed is not None:
+                _record_raised(
+                    context.bot_data.setdefault("pending_feed", {}),
+                    chat_id,
+                    result.pending,
+                    before,
+                    feed,
+                )
 
         await _settle_feed(feed, result)
 
-        # If the continuation itself paused again, stash the feed for the next
-        # _resolve call.
-        if result.pending and feed is not None:
-            context.bot_data.setdefault("pending_feed", {})[chat_id] = feed
         if update.callback_query is not None:
             await _refresh_approvals(update.callback_query, agent, chat_id, result)
         await deliver(
@@ -3542,12 +3819,15 @@ def build_handlers(config: Config) -> list[Any]:
         CommandHandler("env", gated(env_command), filters=allowed_filter),
         CommandHandler("reload", gated(reload_command), filters=allowed_filter),
         CommandHandler("reset", gated(reset_command), filters=allowed_filter),
-        # Approvals — owner only (checked inside each handler), unlike the
-        # whitelisted-principal commands: the tap decides, not the room.
+        # Approvals: running a waiting action is owner only (checked inside
+        # each handler and in ``button``), unlike the whitelisted-principal
+        # commands. Cancelling one is not — whoever asked may withdraw their
+        # own, which ``_resolve`` decides per action.
         CommandHandler(["approve", "yes", "y"], gated(approve), filters=allowed_filter),
         CommandHandler(["deny", "no", "n"], gated(deny), filters=allowed_filter),
         # /cancel is the steps note's ✖ cancel button in words, the way
-        # /approve and /deny are the approval card's buttons in words.
+        # /approve and /deny are the approval card's buttons in words. It
+        # stops the owner's turn, or the sender's own (_cancel_turn).
         CommandHandler("cancel", gated(cancel_command), filters=allowed_filter),
         # Whitelist management — owner only (checked inside each handler).
         CommandHandler("whitelist", gated(whitelist_command), filters=allowed_filter),

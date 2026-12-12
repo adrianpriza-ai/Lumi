@@ -982,6 +982,59 @@ async def test_denying_records_the_refusal_and_continues(config) -> None:
     assert "do not retry" in outcome
 
 
+async def test_a_withdrawal_by_the_asker_is_recorded_as_that(config) -> None:
+    """A frontend may let whoever raised an action take it back (the Telegram
+    bot's /deny, for a whitelisted user's own request). The model is told it
+    was them, not the owner: in a shared room those are different events."""
+    target = config.shell_cwd / "theirs.txt"
+    target.write_text("still here", encoding="utf-8")
+
+    agent = make_agent(
+        config,
+        [
+            make_reply("", [("c1", "run_shell", {"command": "rm theirs.txt"})]),
+            make_reply("ok, cancelled"),
+        ],
+    )
+    first = await agent.handle(CHAT, "delete it")
+    second = await agent.resolve_all(CHAT, [first.pending[0].id], False, declined_by_asker=True)
+
+    assert second.text == "ok, cancelled"
+    assert second.tools_used == []  # nothing ran
+    assert target.exists(), "a withdrawn command must leave the file alone"
+    outcome = last_user_message(agent)
+    assert "The person who asked withdrew this one" in outcome
+    assert "do not retry" in outcome
+
+
+async def test_a_batch_withdrawal_by_the_asker_is_one_note(config) -> None:
+    """``cancel all`` from an asker with several of their own: one note, naming
+    the count, as the owner's batch refusal is one."""
+    agent = make_agent(
+        config,
+        [
+            make_reply(
+                "",
+                [
+                    ("c1", "run_shell", {"command": "rm -rf workspace/one"}),
+                    ("c2", "run_shell", {"command": "rm -rf workspace/two"}),
+                ],
+            ),
+            make_reply("none of them, understood"),
+        ],
+    )
+    first = await agent.handle(CHAT, "clean both up")
+    second = await agent.resolve_all(
+        CHAT, [action.id for action in first.pending], False, declined_by_asker=True
+    )
+
+    assert "none of them" in second.text
+    assert last_user_message(agent) == (
+        "[The person who asked withdrew all 2 of these. "
+        "Do not run them, and do not retry them in another form.]"
+    )
+
+
 async def test_a_non_destructive_command_runs_without_asking(config) -> None:
     """Creating something inside the project is free: no Confirm tap needed.
 
