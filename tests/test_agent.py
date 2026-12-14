@@ -1191,18 +1191,23 @@ async def test_a_long_conversation_is_condensed_not_forgotten(config) -> None:
     never seen. Here the window is tiny, and what survives is the record plus
     the recent turns verbatim.
     """
-    # 5_200 leaves the ~300 tokens of headroom the old 4_800 had before the
-    # system prompt grew (batching + send guidance): the window constant is
-    # incidental here, what the test asserts is that a *filled* window condenses.
-    config.llm.context_window = 5_200
+    # 8_000 leaves the headroom the old 4_800 and 5_200 had before the system
+    # prompt grew (batching + send guidance, then the finishing rules). The
+    # loop stops the moment condensing happens, so a longer prompt cannot make
+    # this test quietly stop asserting — only the cap on turns matters.
+    config.llm.context_window = 8_000
     config.llm.context_headroom = 400
     config.llm.context_keep_recent = 4
     config.llm.max_tool_iterations = 1
 
     agent = make_agent(config, [], llm=CondensingLLM("answer"))
 
-    for i in range(8):
-        await agent.handle(CHAT, f"question {i} " + "detail " * 300)
+    question = ""
+    for i in range(20):
+        question = f"question {i} " + "detail " * 300
+        await agent.handle(CHAT, question)
+        if agent.llm.condensed:
+            break
 
     conv = agent.conversation(CHAT)
     assert agent.llm.condensed > 0, "the window filled, so something had to be condensed"
@@ -1210,7 +1215,7 @@ async def test_a_long_conversation_is_condensed_not_forgotten(config) -> None:
     assert conv.summarised > 0
     assert agent.context.estimate(conv.messages) <= agent.context.budget
     # The newest turn is still there verbatim — that is the one being answered.
-    assert any("question 7 " in str(m.get("content", "")) for m in conv.messages)
+    assert any(question in str(m.get("content", "")) for m in conv.messages)
     # And the record survived on disk, so a restart inherits it too.
     assert any(t.role == "summary" for t in History(config.history_dir).tail(CHAT))
 
@@ -1218,15 +1223,19 @@ async def test_a_long_conversation_is_condensed_not_forgotten(config) -> None:
 async def test_a_condensing_turn_tells_the_chat(config) -> None:
     """Compaction is not a private event: the turn that condensed the
     conversation carries a line saying so, like every other frontend does."""
-    config.llm.context_window = 5_200
+    config.llm.context_window = 8_000
     config.llm.context_headroom = 400
     config.llm.context_keep_recent = 4
     config.llm.max_tool_iterations = 1
 
     agent = make_agent(config, [], llm=CondensingLLM("answer"))
     result = None
-    for i in range(8):
+    seen = 0
+    for i in range(20):
         result = await agent.handle(CHAT, f"question {i} " + "detail " * 300)
+        if agent.llm.condensed > seen:
+            break
+        seen = agent.llm.condensed
 
     assert agent.llm.condensed > 0
     assert result is not None
@@ -1283,13 +1292,15 @@ async def test_the_window_is_not_managed_by_message_count(config) -> None:
 async def test_a_restart_replays_the_record_and_the_turns_after_it(config) -> None:
     """A condensed record is written to the transcript, so a fresh process
     resumes the thread instead of starting the conversation over."""
-    config.llm.context_window = 5_200  # see test_a_long_conversation_is_condensed_not_forgotten
+    config.llm.context_window = 8_000  # see test_a_long_conversation_is_condensed_not_forgotten
     config.llm.context_headroom = 400
     config.llm.context_keep_recent = 4
     config.llm.max_tool_iterations = 1
     agent = make_agent(config, [], llm=CondensingLLM("answer"))
-    for i in range(8):
+    for i in range(20):
         await agent.handle(CHAT, f"question {i} " + "detail " * 300)
+        if agent.llm.condensed:
+            break
     record = agent.conversation(CHAT).summary
     assert record
 
