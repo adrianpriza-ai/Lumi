@@ -251,3 +251,7 @@ __marimo__/
 
 # ZCode local agent state (plans, session config).
 .zcode/
+
+# Local prompt-capture harness: a fake model endpoint and the CODEX_HOME config
+# that points Codex CLI at it. Kept on disk, not in the repo.
+scripts/
