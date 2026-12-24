@@ -405,6 +405,19 @@ impl App {
         self.rendered[index] = lines;
     }
 
+    /// Plain label for a backend tool name: swarm and subagent steps read as
+    /// `swarm` and `agent <name>`, not as raw tool ids.
+    fn tool_label(name: &str) -> String {
+        match name {
+            "spawn_agents" => "swarm".to_string(),
+            "subagent" => "agent".to_string(),
+            _ => match name.strip_prefix("subagent.").filter(|agent| !agent.is_empty()) {
+                Some(agent) => format!("agent {agent}"),
+                None => name.to_string(),
+            },
+        }
+    }
+
     /// Codex's exec line: the mark carries the only colour, the detail sits
     /// in gray, the summary stays dim.
     fn tool_line(name: &str, detail: &str, done: &Option<(String, bool)>) -> Line<'static> {
@@ -413,11 +426,12 @@ impl App {
             Some((_, false)) => ("✗", Style::default().fg(theme::FAILURE)),
             None => ("✳", Style::default().fg(theme::SECONDARY)),
         };
+        let label = Self::tool_label(name);
         let detail_short = backend::truncate(detail.replace('\n', " ").trim(), 72);
         let rest = if detail_short.is_empty() {
-            name.to_string()
+            label
         } else {
-            format!("{name}({detail_short})")
+            format!("{label}({detail_short})")
         };
         let suffix = match done {
             Some((summary, _)) => format!(" · {summary}"),
@@ -446,12 +460,12 @@ impl App {
         let mut names: Vec<(String, usize)> = Vec::new();
         for item in items {
             let name = match item {
-                TraceItem::Thinking(_) => "thinking",
-                TraceItem::Tool { name, .. } => name.as_str(),
+                TraceItem::Thinking(_) => "thinking".to_string(),
+                TraceItem::Tool { name, .. } => Self::tool_label(name),
             };
-            match names.iter_mut().find(|(seen, _)| seen == name) {
+            match names.iter_mut().find(|(seen, _)| seen == &name) {
                 Some((_, count)) => *count += 1,
-                None => names.push((name.to_string(), 1)),
+                None => names.push((name, 1)),
             }
         }
         let joined = names
@@ -893,6 +907,37 @@ mod tests {
 
         let trace = text_of(&app.rendered[0]);
         assert_eq!(trace, "✓ shell(cargo test) · 14 passed");
+    }
+
+    #[test]
+    fn swarm_and_subagent_steps_use_plain_labels() {
+        let mut app = App::new(String::new(), String::new(), String::new());
+        app.push_block(Block::Trace {
+            items: vec![
+                TraceItem::Tool {
+                    name: "spawn_agents".into(),
+                    detail: "explore, research".into(),
+                    done: Some(("done".into(), true)),
+                },
+                TraceItem::Tool {
+                    name: "subagent.code".into(),
+                    detail: "add a test".into(),
+                    done: Some(("done".into(), true)),
+                },
+            ],
+            live: false,
+        });
+
+        let collapsed = text_of(&app.rendered[0]);
+        assert_eq!(collapsed, "▸ 2 steps · swarm, agent code");
+
+        app.toggle_trace();
+        let expanded = text_of(&app.rendered[0]);
+        assert!(expanded.contains("✓ swarm(explore, research) · done"), "{expanded}");
+        assert!(expanded.contains("✓ agent code(add a test) · done"), "{expanded}");
+        assert!(!expanded.contains("spawn_agents"), "{expanded}");
+        assert!(!expanded.contains("subagent"), "{expanded}");
+        assert_eq!(App::tool_label("subagent."), "subagent.");
     }
 
     #[test]

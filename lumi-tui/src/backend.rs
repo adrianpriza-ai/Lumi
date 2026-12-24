@@ -173,6 +173,16 @@ fn str_field(v: &Value, key: &str) -> String {
     v.get(key).and_then(Value::as_str).unwrap_or("").to_string()
 }
 
+/// Split a step detail (`"spawn_agents explore, research"`) into the tool
+/// name and its subject, so the UI can label the tool on its own.
+fn split_tool_detail(detail: &str) -> (String, String) {
+    let trimmed = detail.trim();
+    match trimmed.split_once(char::is_whitespace) {
+        Some((name, rest)) => (name.to_string(), rest.trim().to_string()),
+        None => (trimmed.to_string(), String::new()),
+    }
+}
+
 /// One protocol event → the UI events it implies.
 ///
 /// An unknown `ev` maps to nothing: a newer backend must not panic this
@@ -200,10 +210,8 @@ pub fn map_event(v: &Value, st: &mut MapState) -> Vec<AgentEvent> {
             "tool" => {
                 close_tool(&mut out);
                 st.tool_open = true;
-                out.push(AgentEvent::ToolStart {
-                    name: str_field(v, "detail"),
-                    detail: String::new(),
-                });
+                let (name, detail) = split_tool_detail(&str_field(v, "detail"));
+                out.push(AgentEvent::ToolStart { name, detail });
             }
             // "thinking" arrives before every model call; the spinner already
             // says that. The trace itself, when shown, streams as its own
@@ -679,6 +687,18 @@ mod tests {
             ]
             if name == "run_shell" && second == "web"
         ));
+    }
+
+    #[test]
+    fn tool_step_detail_splits_name_and_subject() {
+        let (got, _) = map(&[
+            r#"{"ev":"step","kind":"tool","detail":"spawn_agents explore, research"}"#,
+            r#"{"ev":"step","kind":"tool","detail":"subagent.code add a test"}"#,
+        ]);
+        assert!(matches!(&got[0], AgentEvent::ToolStart { name, detail }
+            if name == "spawn_agents" && detail == "explore, research"));
+        assert!(matches!(&got[2], AgentEvent::ToolStart { name, detail }
+            if name == "subagent.code" && detail == "add a test"));
     }
 
     #[test]

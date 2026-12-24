@@ -46,7 +46,6 @@ fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
                 .fg(theme::TEXT)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled("  chat", Style::default().fg(theme::MUTED)),
     ]);
     let right = Line::from(vec![
         Span::styled(app.model.clone(), Style::default().fg(theme::MUTED)),
@@ -80,22 +79,10 @@ fn draw_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 
     if lines.is_empty() {
-        let mut empty = Vec::new();
-        empty.push(Line::from(""));
-        empty.push(Line::from(Span::styled(
-            "  lumi chat",
-            Style::default()
-                .fg(theme::TEXT)
-                .add_modifier(Modifier::BOLD),
-        )));
-        empty.push(Line::from(Span::styled(
+        let empty = vec![Line::from(Span::styled(
             "  type a message, or /help for commands",
             Style::default().fg(theme::MUTED),
-        )));
-        empty.push(Line::from(Span::styled(
-            "  enter sends · shift+enter (or ctrl+j) adds a line",
-            Style::default().fg(theme::MUTED),
-        )));
+        ))];
         frame.render_widget(Paragraph::new(empty), area);
         return;
     }
@@ -145,10 +132,7 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
             ),
         ])
     } else {
-        Line::from(Span::styled(
-            " enter send · shift+enter newline · ctrl+t trace · /help commands",
-            Style::default().fg(theme::MUTED),
-        ))
+        Line::from(Span::styled(" /help", Style::default().fg(theme::MUTED)))
     };
 
     let right = Line::from(vec![
@@ -166,26 +150,24 @@ fn draw_status(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn composer_height(app: &App) -> u16 {
-    // Border(2) + content lines, capped so a wall of pasted text stays sane.
+    // Top rule (1) + content lines, capped so a wall of pasted text stays sane.
     let needed = app.composer.lines.len() as u16;
-    (needed + 2).clamp(3, 12)
+    (needed + 1).clamp(2, 11)
 }
 
 fn draw_composer(frame: &mut Frame, app: &App, area: Rect) {
-    // Codex's composer: a quiet rounded box — dim while empty or busy, white
-    // while you are typing — with no title label; the empty box shows a dim
-    // placeholder line instead.
-    let border = if app.busy || app.composer.is_empty() {
+    // One quiet top rule above a plain `›` prompt — dim while empty or busy,
+    // white while you are typing. No box.
+    let rule = if app.busy || app.composer.is_empty() {
         theme::MUTED
     } else {
         theme::TEXT
     };
     let block = TuiBlock::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border));
+        .borders(Borders::TOP)
+        .border_style(Style::default().fg(rule));
 
-    let visible = area.height.saturating_sub(2) as usize;
+    let visible = area.height.saturating_sub(1) as usize;
     // Stateless scroll: show a window ending at the cursor row once the text
     // outgrows the box, so the caret never falls off the bottom.
     let offset = app
@@ -195,28 +177,29 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect) {
         .min(app.composer.lines.len().saturating_sub(visible.min(app.composer.lines.len())));
     let mut lines: Vec<Line> = Vec::new();
     for (i, text) in app.composer.lines.iter().skip(offset).take(visible).enumerate() {
+        let prompt = if i + offset == 0 { " › " } else { "   " };
         if i + offset == app.composer.row {
             // Show the caret as a reverse-space; the real cursor is placed too.
             let (head, caret, tail) = split_at_col(text, app.composer.col);
             lines.push(Line::from(vec![
-                Span::raw(format!(" {head}")),
+                Span::raw(format!("{prompt}{head}")),
                 Span::styled(caret, Style::default().add_modifier(Modifier::REVERSED)),
                 Span::raw(tail),
             ]));
         } else {
-            lines.push(Line::from(Span::raw(format!(" {text}"))));
+            lines.push(Line::from(Span::raw(format!("{prompt}{text}"))));
         }
     }
     if app.composer.is_empty() {
         lines.clear();
         lines.push(Line::from(Span::styled(
-            " ask lumi…",
+            " › ask lumi…",
             Style::default().fg(theme::MUTED),
         )));
     }
     frame.render_widget(Paragraph::new(lines).block(block), area);
 
-    // Terminal cursor at the caret position: border (1) + leading pad (1) +
+    // Terminal cursor at the caret position: top rule (1) + prompt (3) +
     // display width of everything before it, adjusted for the scroll window.
     let row_text = app
         .composer
@@ -229,10 +212,10 @@ fn draw_composer(frame: &mut Frame, app: &App, area: Rect) {
         .take(app.composer.col)
         .map(|c| UnicodeWidthChar::width(c).unwrap_or(1))
         .sum();
-    let inner_x = area.x + 2 + head_w as u16;
-    let display_col = inner_x.min(area.x + area.width.saturating_sub(2));
+    let inner_x = area.x + 3 + head_w as u16;
+    let display_col = inner_x.min(area.x + area.width.saturating_sub(1));
     let cursor_y = area.y + 1 + (app.composer.row - offset) as u16;
-    frame.set_cursor_position((display_col, cursor_y.min(area.y + area.height.saturating_sub(2))));
+    frame.set_cursor_position((display_col, cursor_y.min(area.y + area.height.saturating_sub(1))));
 }
 
 fn split_at_col(text: &str, col: usize) -> (String, String, String) {
@@ -355,9 +338,20 @@ mod tests {
         assert!(flat.contains("✳ lumi"), "header wordmark: {flat}");
         assert!(flat.contains("● you"), "user label: {flat}");
         assert!(flat.contains("✓ shell(cargo test) · 14 passed"), "tool step: {flat}");
-        assert!(flat.contains("ask lumi…"), "composer placeholder: {flat}");
-        assert!(flat.contains("enter send · shift+enter newline"), "idle hints: {flat}");
-        assert!(flat.contains("ctrl+t trace"), "trace hint: {flat}");
+        assert!(flat.contains("› ask lumi…"), "composer placeholder: {flat}");
+        assert!(flat.contains(" /help"), "idle hint: {flat}");
+        assert!(!flat.contains("chat"), "no chat subtitle: {flat}");
+        assert!(!flat.contains("shift+enter newline"), "no long hint row: {flat}");
+    }
+
+    #[test]
+    fn the_empty_screen_shows_one_hint_line() {
+        let mut app = App::new("test-model".into(), "local".into(), "off".into());
+        let flat = render_screen(&mut app, 80, 24).join("\n");
+
+        assert!(flat.contains("type a message, or /help for commands"), "one hint: {flat}");
+        assert!(!flat.contains("lumi chat"), "no empty-screen title: {flat}");
+        assert!(!flat.contains("enter sends"), "no second hint: {flat}");
     }
 
     #[test]
