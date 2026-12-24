@@ -115,7 +115,19 @@ key_strategy = ""
 # /mode changes it for this process; a restart resets it.
 mode = "default"
 # Remove a tool from this list to disable it everywhere.
-enabled = ["run_shell", "files", "read_file", "list_files", "grep", "memory", "more_context", "web", "mcp", "context7", "ocr", "image_gen", "send", "skills"]
+enabled = ["run_shell", "files", "read_file", "list_files", "grep", "memory", "more_context", "web", "mcp", "context7", "ocr", "image_gen", "send", "skills", "subagent", "spawn_agents"]
+
+[tools.subagent]
+# Let the main agent hand a subtask to a specialist subagent (explore, research, code).
+# The subagent runs in its own isolated context with only its allowed tools.
+# Add your own agents as markdown files with front matter + system prompt body in
+# data/agents/<name>.md (project) or ~/.config/lumi/agents/<name>.md (global).
+# Front matter: name, description, tools, max_iterations, model (optional).
+enabled = true
+# Tool-call round trips one subagent run may take before it must report.
+max_iterations = 12
+# Most subagents one spawn_agents swarm call may run at the same time.
+max_parallel = 4
 
 [tools.shell]
 enabled = true
@@ -136,8 +148,9 @@ extra_confirm = []
 
 [tools.files]
 enabled = true
-# Writable directories, relative to the project root. data/skills holds skills.
-writable = ["workspace", "data/skills"]
+# Writable directories, relative to the project root. data/skills holds skills,
+# data/agents holds your local subagent definitions (writes there ask once).
+writable = ["workspace", "data/skills", "data/agents"]
 # Chars handed to the model per read. 0 = no cap.
 max_read_chars = 200000
 max_write_chars = 200000

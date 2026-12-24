@@ -1567,6 +1567,8 @@ STEP_LABELS = {
     "image_gen": "🎨 Image Gen",
     "send": "✉️ Send",
     "skills": "🧩 Skills",
+    "subagent": "🤖 Subagent",
+    "spawn_agents": "🐝 Swarm",
 }
 
 
@@ -1596,6 +1598,12 @@ def step_label(kind: str, detail: str = "") -> str:
             key, _, subject = detail.partition(" ")
             if label := STEP_LABELS.get(key):
                 return f"{label} {subject}".rstrip()
+        if detail.startswith("subagent."):
+            _, _, subject = detail.partition(".")
+            return f"{STEP_LABELS['subagent']} {subject}".rstrip()
+        if detail == "spawn_agents" or detail.startswith("spawn_agents "):
+            subject = detail[len("spawn_agents") :].strip()
+            return f"{STEP_LABELS['spawn_agents']} {subject}".rstrip()
         return STEP_LABELS.get(detail, f"🔧 {detail}")
     return f"· {kind}{f' {detail}' if detail else ''}"
 

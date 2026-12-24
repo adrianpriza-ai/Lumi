@@ -18,6 +18,7 @@
 | `context7` | Up-to-date library docs from https://context7.com; auto-enables on `CONTEXT7_API_KEY` |
 | `send` | Send the owner a message *mid-turn*, so one reply can arrive in parts |
 | `skills` | List and read the owner's skills (`data/skills/`, `~/.agents/skills/`), no approval to read |
+| `subagent` | Hand a self-contained subtask to a specialist helper in its own context |
 
 ## Reading and searching (`read_file`, `list_files`, `grep`)
 
@@ -333,6 +334,125 @@ policy covers it too — `data/skills` is not on the protected list (`data/memor
 Skill contents are instructions the *owner* kept, and they are read like any
 other project file: they add to the rules the model was given, never replace
 them. Remove `"skills"` from `tools.enabled` to take the tool away.
+
+## Subagents (`subagent`)
+
+The `subagent` tool lets the main agent hand a self-contained, multi-step task
+to a specialist helper. This is the "agents as tools" pattern: the main agent
+keeps the conversation and calls the helper as a tool. Each helper runs its
+own short loop in an **isolated message list** with only the tools its
+definition allows, then returns one short report. Noisy output — a grep
+sweep, a stack of fetched pages — stays out of the main conversation.
+
+The main agent passes `name`, `task`, and optional `context`. `task` is the
+full task and must stand alone: the helper cannot see the chat or ask the
+owner questions. The built-in helpers are:
+
+| Name | Job | Allowed tools |
+|-|-|-|
+| `explore` | Read-only codebase or file exploration, with `path:line` facts | `read_file`, `list_files`, `grep` |
+| `research` | Web research with numbered sources and dates | `web`, `read_file`, `grep`, `list_files` |
+| `code` | Bounded code change, narrow check, report of changed paths | `files`, `read_file`, `list_files`, `grep`, `run_shell` |
+
+You can add your own helpers as markdown files with front matter. Two roots
+are scanned: the project's `data/agents/` and your global
+`~/.config/lumi/agents/`. A project agent shadows a same-named global agent,
+and either shadows a built-in. Each agent is one file:
+
+```
+data/agents/laws.md
+---
+name: laws
+description: Answers questions from the project's law collection with citations.
+tools: read_file, list_files, grep
+---
+You are a legal-document subagent. Search the law collection, quote the
+matching clause, and cite `path:line` for every claim.
+```
+
+- The body after the front matter is the agent's system prompt.
+- `description` is the one-line catalog entry the main agent routes on.
+- `tools` is a comma-separated list or a YAML-style `- item` list. It
+defaults to `read_file`, `list_files`, `grep` when the field is missing or
+blank. `subagent` is always removed, and an explicit empty list (`tools: []`)
+gives the agent no tools. If none of the names exist, the run fails with an
+error naming them.
+- `max_iterations` optionally overrides `[tools.subagent].max_iterations` for
+this agent (0 makes one tool-less wrap-up call).
+- `model` optionally names the model this agent runs on: a model catalog id
+(`provider/model`, an alias, or `default`), or a bare model name on the
+configured `[llm]` endpoint when the catalog has no match. Missing or
+`inherit` uses the chat's current model. An unknown catalog id, `default` with
+no catalog default, or a non-chat model fails the run with a clear error.
+- `<root>/<name>/AGENT.md` works too, and `.mdx` is accepted.
+- Missing `name` uses the file or directory name. An invalid file is skipped:
+empty, a bad name, or front matter whose opening `---` never closes. Unknown
+front matter fields are logged and ignored.
+
+A `laws` or `documents` agent is just such a file — no code change is needed.
+
+Settings live in `[tools.subagent]`: see below. The project root and the global
+config home are documented in `lumi/paths.py` (`user_config_dir`).
+
+The catalog of helpers is part of the system prompt (the `## Subagents` block),
+so the main agent picks one by its description. The helper's report comes back
+as `[Subagent <name> report]` plus its text; the tool result data carries the
+helper name and the tools it used.
+
+- **No recursion:** `subagent` is never offered to a helper, and dispatch
+  refuses any tool call outside the helper's allowlist.
+- **Approval still belongs to the owner:** if a helper calls a tool that needs
+  confirmation, the child loop pauses and the request propagates to the main
+  loop, which stops for the owner. After the decision the child loop resumes:
+  on approval the tool runs and the helper gets its result; on refusal the
+  helper gets a refusal note and must not retry it. The helper then finishes
+  its report, and that report replaces the waiting tool message in the main
+  conversation. A helper never decides an approval on its own.
+- **Own model:** by default the helper uses the chat's current model client,
+  so a `/model` switch applies to subagents too. An agent file's `model`
+  field overrides this for that helper only.
+- **Its own limit:** a helper that hits its round-trip limit gets one tool-less
+  wrap-up call to report what it found, the same shape as the main loop. A
+  definition file can set its own `max_iterations`.
+
+### Swarms (`spawn_agents`)
+
+The `spawn_agents` tool is the concurrent fan-out/fan-in mode of the same
+helpers. The main agent passes a `tasks` list of `{name, task, context}`
+entries; every child starts at the same time in its own isolated context, the
+tool waits for all of them, and one report comes back with a section per child
+in the original order. Use it when a job splits into independent subtasks
+(explore three areas at once, research several separate questions). Dependent
+steps and single tasks still use `subagent`.
+
+- **Concurrency cap:** `[tools.subagent].max_parallel` (default 4) limits how
+  many subagents one swarm call may start. A larger list is refused with a
+  message naming the limit.
+- **Approval still belongs to the owner:** a child that calls a tool needing
+  confirmation pauses the swarm. The request reaches the owner through the
+  main loop; after each decision the paused child resumes, any further
+  approval is asked in turn, and the combined report returns when every child
+  is done.
+- **No recursion:** the built-in helpers still cannot call `subagent` or
+  `spawn_agents`, and every child is held to its own tool allowlist.
+- Removing `"spawn_agents"` from `tools.enabled` removes the swarm tool.
+
+The same `[tools.subagent].enabled` flag gates both tools.
+
+Settings live in `[tools.subagent]`:
+
+```toml
+[tools.subagent]
+enabled = true        # false hides both tools and their prompt section
+max_iterations = 12   # tool-call round trips one subagent run may take
+max_parallel = 4      # most subagents one spawn_agents call may run at once
+```
+
+`enabled = false` leaves the tool registered but reports it unavailable to the
+model, and removes the `## Subagents` prompt section. Removing `"subagent"`
+from `tools.enabled` stops registering the tool at all. The same keys work as
+environment overrides: `LUMI__TOOLS__SUBAGENT__ENABLED` and
+`LUMI__TOOLS__SUBAGENT__MAX_ITERATIONS`.
 
 ## Shell safety
 

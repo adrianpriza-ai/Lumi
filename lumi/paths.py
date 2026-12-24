@@ -32,7 +32,7 @@ def user_config_dir() -> Path:
 
     This is where personal configuration lives: ``config.toml`` (the base
     layer under the project's), ``models.json`` (the model catalog),
-    ``skills/`` (a user skill root) and, later, ``agents/``. The project's
+    ``skills/`` (a user skill root) and ``agents/`` (custom subagent definitions). The project's
     own files win over anything here — the repo stays self-contained, this
     directory fills in the owner's personal setup.
 

@@ -16,12 +16,11 @@ from typing import Any
 import pytest
 from test_ocr import PNG_1PX, StubLLM, make_pdf
 
-from lumi.agent import _tool_message_content
 from lumi.bot import _quoted_prefix
 from lumi.chatlog import ChatLog, LogEntry, media_entry_from
 from lumi.config import OCR_DEFAULT_BASE_URL
 from lumi.context import ELIDED_FLAG, content_chars
-from lumi.tools.base import ToolContext, ToolError, ToolResult
+from lumi.tools.base import ToolContext, ToolError, ToolResult, tool_message_content
 from lumi.tools.docread import (
     DocumentReader,
     media_kind,
@@ -362,13 +361,13 @@ async def test_render_still_serves_a_normal_page(project: Path) -> None:
 
 def test_a_plain_tool_result_stays_text() -> None:
     result = ToolResult(text="just words")
-    assert _tool_message_content(result) == "just words"
+    assert tool_message_content(result) == "just words"
 
 
 def test_an_attached_image_becomes_an_image_url_part() -> None:
     result = ToolResult(text="--- pic.png (image) ---", images=[("image/png", "AA")])
 
-    content = _tool_message_content(result)
+    content = tool_message_content(result)
 
     assert isinstance(content, list)
     assert content[0] == {"type": "text", "text": "--- pic.png (image) ---"}

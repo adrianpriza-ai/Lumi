@@ -231,6 +231,8 @@ def test_defaults_apply_with_no_config_file(project) -> None:
         "image_gen",
         "send",
         "skills",
+        "subagent",
+        "spawn_agents",
     ]
 
 
@@ -947,6 +949,63 @@ def test_the_shipped_config_enables_ocr(project) -> None:
     loaded = load_config(project)
     assert loaded.tools.is_enabled("ocr")
     assert loaded.tools.ocr.enabled
+
+
+def test_the_subagent_settings_have_safe_defaults(config) -> None:
+    assert "subagent" in config.tools.enabled
+    assert config.tools.subagent.enabled is True
+    assert config.tools.subagent.max_iterations == 12
+    assert config.tools.subagent.max_parallel == 4
+
+
+def test_the_subagent_settings_can_come_from_toml_or_env(project, monkeypatch) -> None:
+    (project / "config.toml").write_text(
+        "[tools.subagent]\nenabled = false\nmax_iterations = 4\n", encoding="utf-8"
+    )
+    loaded = load_config(project)
+    assert loaded.tools.subagent.enabled is False
+    assert loaded.tools.subagent.max_iterations == 4
+
+    monkeypatch.setenv("LUMI__TOOLS__SUBAGENT__ENABLED", "true")
+    monkeypatch.setenv("LUMI__TOOLS__SUBAGENT__MAX_ITERATIONS", "7")
+    overridden = load_config(project)
+    assert overridden.tools.subagent.enabled is True
+    assert overridden.tools.subagent.max_iterations == 7
+
+
+def test_a_negative_subagent_max_iterations_is_reported(config) -> None:
+    config.tools.subagent.max_iterations = -1
+    assert (
+        "tools.subagent.max_iterations cannot be negative "
+        "(0 means: one tool-less wrap-up call)" in validate(config)
+    )
+
+
+def test_a_zero_subagent_max_iterations_is_valid(config) -> None:
+    config.tools.subagent.max_iterations = 0
+    assert not any("subagent.max_iterations" in problem for problem in validate(config))
+
+
+def test_subagent_max_parallel_must_be_at_least_one(config) -> None:
+    config.tools.subagent.max_parallel = 0
+    assert "tools.subagent.max_parallel must be at least 1" in validate(config)
+
+
+def test_the_shipped_config_enables_spawn_agents(project) -> None:
+    shipped = Path(__file__).resolve().parents[1] / "config.toml"
+    (project / "config.toml").write_text(shipped.read_text(encoding="utf-8"), encoding="utf-8")
+    loaded = load_config(project)
+    assert loaded.tools.is_enabled("spawn_agents")
+    assert loaded.tools.subagent.max_parallel == 4
+
+
+def test_the_shipped_config_enables_subagent(project) -> None:
+    shipped = Path(__file__).resolve().parents[1] / "config.toml"
+    (project / "config.toml").write_text(shipped.read_text(encoding="utf-8"), encoding="utf-8")
+    loaded = load_config(project)
+    assert loaded.tools.is_enabled("subagent")
+    assert loaded.tools.subagent.enabled
+    assert loaded.tools.subagent.max_iterations == 12
 
 
 # --------------------------------------------------------------------------- #

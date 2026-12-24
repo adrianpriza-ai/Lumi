@@ -115,6 +115,26 @@ class ToolResult:
         return truncate(self.text, max_chars)
 
 
+def tool_message_content(tool_result: ToolResult) -> str | list[dict[str, Any]]:
+    """The ``role: "tool"`` message body for *tool_result*.
+
+    Plain text for the ordinary result. When the tool attached images the
+    body becomes a multimodal content array — text first, then the images —
+    which the LLM client routes to the configured vision model, exactly the
+    shape and path an owner-sent photo already takes. Tools are told to keep
+    :attr:`ToolResult.images` for things the model must *look at*; everything
+    else belongs in the text.
+    """
+    if not tool_result.images:
+        return tool_result.for_model()
+    content: list[dict[str, Any]] = [{"type": "text", "text": tool_result.for_model()}]
+    content.extend(
+        {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}}
+        for mime, data in tool_result.images
+    )
+    return content
+
+
 class Tool(abc.ABC):
     """Base class for every capability exposed to the model."""
 

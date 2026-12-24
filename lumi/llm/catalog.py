@@ -98,6 +98,10 @@ class CatalogError(ValueError):
     """A model id could not be resolved, or a catalog could not be read."""
 
 
+class AmbiguousModelError(CatalogError):
+    """A bare model name matches more than one catalog entry."""
+
+
 # --------------------------------------------------------------------------- #
 # JSONC
 # --------------------------------------------------------------------------- #
@@ -254,6 +258,31 @@ class ProviderInfo:
 # --------------------------------------------------------------------------- #
 # Building from raw JSONC
 # --------------------------------------------------------------------------- #
+
+
+def catalog_layers(config: Any) -> list[Path]:
+    """The catalog files in merge order: the user's first, the project's second."""
+    return [
+        user_config_dir() / CATALOG_FILENAME,
+        config.root / PROJECT_CATALOG_FILENAME,
+    ]
+
+
+def catalog_signature(config: Any) -> tuple[Any, ...]:
+    """A cheap key for the catalog files: path, existence, mtime and size.
+
+    Used to notice an edited, added or removed ``models.json`` without
+    parsing the files on every lookup.
+    """
+    parts: list[Any] = []
+    for path in catalog_layers(config):
+        try:
+            stat = path.stat()
+        except OSError:
+            parts.append((str(path), None, None))
+            continue
+        parts.append((str(path), stat.st_mtime_ns, stat.st_size))
+    return tuple(parts)
 
 
 def _slug(name: str) -> str:
@@ -493,10 +522,7 @@ class ModelCatalog:
     def load(cls, config: Any) -> ModelCatalog:
         """Load and merge the catalog layers. Never raises: problems are
         collected and logged so ``/model`` and ``lumi doctor`` can show them."""
-        layers = [
-            user_config_dir() / CATALOG_FILENAME,
-            config.root / PROJECT_CATALOG_FILENAME,
-        ]
+        layers = catalog_layers(config)
         merged: dict[str, Any] = {}
         sources: list[Path] = []
         problems: list[str] = []
@@ -645,7 +671,7 @@ class ModelCatalog:
             raise CatalogError(
                 f"no model named {query!r}; models: {known or 'none — the catalog is empty'}"
             )
-        raise CatalogError(f"{query!r} is ambiguous: {', '.join(sorted(matches))}")
+        raise AmbiguousModelError(f"{query!r} is ambiguous: {', '.join(sorted(matches))}")
 
     def provider_of(self, model: ModelInfo) -> ProviderInfo:
         return self._by_id[model.provider_id]
@@ -776,8 +802,11 @@ __all__ = [
     "PROJECT_CATALOG_FILENAME",
     "KINDS",
     "KEY_STRATEGY_MAP",
+    "AmbiguousModelError",
     "CatalogError",
     "ModelCatalog",
+    "catalog_layers",
+    "catalog_signature",
     "ModelInfo",
     "ModelSelections",
     "ProviderInfo",

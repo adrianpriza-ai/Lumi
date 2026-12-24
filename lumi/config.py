@@ -1342,6 +1342,18 @@ def canonical_tool_name(name: str) -> str:
 
 
 @dataclass(slots=True)
+class SubagentConfig:
+    #: Gate for the ``subagent`` tool. False leaves the tool registered but
+    #: ``available()`` says no; removing ``subagent`` from ``tools.enabled``
+    #: takes it away from the model entirely.
+    enabled: bool = True
+    #: Tool-call round trips one subagent run may take before it must report.
+    max_iterations: int = 12
+    #: Most subagents one `spawn_agents` swarm call may run at the same time.
+    max_parallel: int = 4
+
+
+@dataclass(slots=True)
 class ToolsConfig:
     #: The permission mode — how much asks before it runs. One of
     #: ``default``, ``accept-edits``, ``bypass`` or ``bypass-sudo``
@@ -1366,6 +1378,8 @@ class ToolsConfig:
             "image_gen",
             "send",
             "skills",
+            "subagent",
+            "spawn_agents",
         ]
     )
     shell: ShellConfig = field(default_factory=ShellConfig)
@@ -1375,6 +1389,7 @@ class ToolsConfig:
     context7: Context7Config = field(default_factory=Context7Config)
     ocr: OCRConfig = field(default_factory=OCRConfig)
     image_gen: ImageGenConfig = field(default_factory=ImageGenConfig)
+    subagent: SubagentConfig = field(default_factory=SubagentConfig)
 
     def is_enabled(self, name: str) -> bool:
         wanted = canonical_tool_name(name)
@@ -1776,9 +1791,10 @@ def validate(config: Config) -> list[str]:
         problems.append("llm.inference_retry_delay cannot be negative")
     # 0 is the "no limit" state for these, so only a negative number is a
     # mistake — a limit is something you opt into here, not something the
-    # defaults impose on you. The tool budget is the exception: since the
-    # wrap-up call, 0 lands the turn at exactly one tool-less call, so its
-    # message says what 0 means instead of copying the loop's.
+    # defaults impose on you. The tool budgets (main loop and subagent) are
+    # the exception: since the wrap-up call, 0 lands the run at exactly one
+    # tool-less call, so their message says what 0 means instead of copying
+    # the loop's.
     for label, value in (
         ("llm.max_tokens", config.llm.max_tokens),
         ("llm.reasoning_tokens", config.llm.reasoning_tokens),
@@ -1793,16 +1809,19 @@ def validate(config: Config) -> list[str]:
         ("tools.web.max_results", config.tools.web.max_results),
         ("tools.web.max_content_chars", config.tools.web.max_content_chars),
         ("tools.ocr.max_pages", config.tools.ocr.max_pages),
+        ("tools.subagent.max_iterations", config.tools.subagent.max_iterations),
     ):
         if value < 0:
             zero_means = (
                 "(0 means: one tool-less wrap-up call)"
-                if label == "llm.max_tool_iterations"
+                if label in ("llm.max_tool_iterations", "tools.subagent.max_iterations")
                 else "(0 means: no limit)"
             )
             problems.append(f"{label} cannot be negative {zero_means}")
     if config.tools.ocr.render_scale <= 0:
         problems.append("tools.ocr.render_scale must be a positive number (1.0 = 72 DPI)")
+    if config.tools.subagent.max_parallel < 1:
+        problems.append("tools.subagent.max_parallel must be at least 1")
     if config.tools.ocr.timeout_seconds <= 0:
         problems.append("tools.ocr.timeout_seconds must be a positive number of seconds")
     table_format = config.tools.ocr.table_format.strip().lower()
@@ -1906,6 +1925,8 @@ def validate(config: Config) -> list[str]:
             "image_gen",
             "send",
             "skills",
+            "subagent",
+            "spawn_agents",
         }:
             problems.append(f"unknown tool {name!r} in tools.enabled")
 

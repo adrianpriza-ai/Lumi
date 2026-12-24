@@ -37,13 +37,29 @@ from .config import MODEL_ENV_VARS, Config
 from .context import ContextReport, ContextWindow
 from .llm import LLMClient, OpenAICompatClient, ToolCall, build_llm
 from .llm.base import DELTA_TEXT, USAGE_REASONING, LLMError, LLMReply
-from .llm.catalog import CatalogError, ModelCatalog, ModelInfo, ModelSelections
+from .llm.catalog import (
+    AmbiguousModelError,
+    CatalogError,
+    ModelCatalog,
+    ModelInfo,
+    ModelSelections,
+    catalog_signature,
+)
 from .llm.reasoning import is_security_rejection
 from .memory import History, MemoryFile, MemoryStore
 from .paths import relative_to_root
 from .personality import Personality
-from .tools import NeedsApproval, ToolContext, ToolRegistry, build_registry
+from .tools import NeedsApproval, ToolContext, ToolRegistry, ToolResult, build_registry
+from .tools.base import tool_message_content
 from .tools.skills import SKILL_PROVENANCE, SkillsTool, fence_skill
+from .tools.subagent import (
+    AGENT_PROVENANCE,
+    SubagentApproval,
+    SubagentContinuation,
+    SubagentSpec,
+    SubagentTool,
+    run_subagent,
+)
 from .util.log import get_logger
 
 log = get_logger(__name__)
@@ -99,6 +115,25 @@ them disagree, follow this block.
   specific, rather than answering from memory.
 - Keep your memory files tidy: short declarative facts, one per line, no
   transcripts.
+
+## Use your tools
+
+Tools are how you do the job. A reply without a tool call is only right for
+pure conversation, a restatement of something already in front of you, or a
+job that truly has no tool for it.
+
+- Act first: when a tool can finish the job or check a fact, call it now
+  instead of answering from memory or telling the owner what you would do.
+  Most requests that mention files, code, commands, the web, memory or the
+  project are tool jobs.
+- Never ask the owner for something a tool can find: read the file, list the
+  directory, search the web, check the command output.
+- Chain tools freely — read, edit, run, read the result, fix — for as many
+  steps as the job needs. Several tool calls in a row is normal.
+- When a big, self-contained piece of work would flood this conversation —
+  exploring a codebase, researching a topic, a bounded code change — hand it
+  to the `subagent` tool when it is listed under Tools. It works in its own
+  context and reports back.
 
 ## Finishing the job
 
@@ -231,11 +266,19 @@ TOOL_PREAMBLE = """\
 
 {tools}
 
+Use these tools by default. Before you answer, ask: is there a tool that
+would make this answer more accurate, or actually finish the task? If yes,
+call it now in this reply.
+
 When you use a tool:
 
 - A call can come back as "needs approval": the owner has to tap Confirm.
 - Prefer the `files` tool for edits; reach for the shell only when a command,
   not you, produces the bytes.
+- Do not announce a tool call instead of making it: no "let me check", no
+  "I will run" — make the call in the same reply.
+- When one tool result tells you the next step, take it in the same turn;
+  stop only when the job is done or you are truly blocked.
 - Cite web results by their bracketed number, e.g. "as of today [2]". Check the
   publish date on each hit: a result is not current just because it ranks
   first, and a page older than the question deserves a second search.
@@ -256,6 +299,30 @@ When you use a tool:
 - Only the tools listed above are available right now. If a capability is
   missing here it is because an API key is unset or the tool was disabled in
   config — say so plainly rather than trying to call it.
+"""
+
+SUBAGENTS_PREAMBLE = """\
+## Subagents
+
+You can hand a self-contained, multi-step subtask to a specialist with the
+`subagent` tool (`name`, `task`, and optional `context`). Each one works in
+its own separate context with only its own smaller set of tools, and returns
+one short report — noisy searches and long chains stay out of this chat.
+
+When a job splits into independent subtasks, use the `spawn_agents` tool (a
+`tasks` list of `name`, `task` and optional `context` entries) to run those
+subagents at the same time: all of them start together and you get one
+combined report with a section per task. Use it only for tasks that do not
+depend on each other's results; for one task use `subagent`.
+
+{provenance}
+
+{catalog}
+
+Use a subagent when the subtask is big enough to be its own job, or when
+several independent lookups would fill this conversation. Do one quick tool
+call directly instead. Give the subagent a complete task: it cannot see this
+conversation and cannot ask the owner questions.
 """
 
 SKILLS_PREAMBLE = """\
@@ -363,6 +430,16 @@ MEMORY_PROVENANCE_NOTE = (
 #: action is cancelled, the model is told, and the chat becomes evictable.
 APPROVAL_TTL_SECONDS = 12 * 3600
 
+#: Notes added to the conversation when an approval still needs an owner
+#: decision before the turn can go on.
+APPROVAL_CHANGED_NOTE = (
+    "[The owner approved this run, but what it would write changed "
+    "since the approval was captured, so the owner is asked again below.]"
+)
+SUBAGENT_APPROVAL_NOTE = (
+    "[The subagent needs the owner's approval for another tool before it can finish.]"
+)
+
 #: Fractions of ``llm.max_tool_iterations`` at which the model is told how many
 #: round trips it has left. The loop counts *model calls*, not tool calls, so
 #: the thing that runs out is the number of times the model may look at the
@@ -416,6 +493,13 @@ class PendingAction:
     preview: str
     #: Monotonic clock of when the question was asked; see APPROVAL_TTL_SECONDS.
     created: float = field(default_factory=time.monotonic)
+    #: Paused child run waiting on this decision (the ``subagent`` tool).
+    #: None for an ordinary tool call; the resumed report replaces the waiting
+    #: tool message named by :attr:`parent_call_id`.
+    resume: SubagentContinuation | None = None
+    #: The parent tool-call id whose waiting tool message the resumed report
+    #: replaces. Empty for a direct ``run_tool`` call with no parent message.
+    parent_call_id: str = ""
 
     def expired(self, now: float | None = None) -> bool:
         """True once the owner has left this question unanswered for too long."""
@@ -568,13 +652,19 @@ class Agent:
         self.memory = memory
         self.history = history
         self.registry = registry if registry is not None else build_registry(config, memory)
+        for tool_name in ("subagent", "spawn_agents"):
+            subagent_tool = self.registry.get(tool_name)
+            if isinstance(subagent_tool, SubagentTool):
+                subagent_tool.runner = self._run_subagent
         self.llm = llm if llm is not None else build_llm(config)
         #: The model catalog from ``~/.config/lumi/models.json`` and the
         #: project's ``.models.json`` — empty when neither exists, and then
-        #: every chat simply uses the configured ``[llm]`` model.
-        self.model_catalog = ModelCatalog.load(config)
-        if self.model_catalog.problems:
-            log.warning("model catalog problems: %s", "; ".join(self.model_catalog.problems))
+        #: every chat simply uses the configured ``[llm]`` model. The
+        #: :attr:`model_catalog` property reloads it when either file changes.
+        self._model_catalog = ModelCatalog.load(config)
+        self._model_catalog_key = catalog_signature(config)
+        if self._model_catalog.problems:
+            log.warning("model catalog problems: %s", "; ".join(self._model_catalog.problems))
         #: Per-chat model choices, persisted in ``data/chat-models.json``.
         self.model_selections = ModelSelections(config.data_dir / "chat-models.json")
         #: The ``[llm.vision]`` route client, built on first need: a chat
@@ -584,6 +674,8 @@ class Agent:
         self._vision_route_checked = False
         self._summary_client: LLMClient | None = None
         self._summary_client_resolved = False
+        #: Clients built for agent files' ``model`` field, keyed by the name.
+        self._subagent_clients: dict[str, LLMClient] = {}
         self.context = ContextWindow(
             config,
             llm=self.llm,
@@ -639,6 +731,112 @@ class Agent:
             provenance=SKILL_PROVENANCE, catalog=fence_skill("\n".join(lines))
         )
 
+    def subagents_prompt(self) -> str:
+        """The subagent catalog for the system prompt, or ``""`` when none.
+
+        Like :meth:`skills_prompt`, the block is built from the registered tool
+        so a disabled or unavailable ``subagent`` tool advertises nothing.
+        """
+        tool = self.registry.get("subagent")
+        if not isinstance(tool, SubagentTool):
+            return ""
+        if not self.registry.availability(tool)[0]:
+            return ""
+        lines = tool.catalog_lines()
+        if not lines:
+            return ""
+        return SUBAGENTS_PREAMBLE.format(
+            provenance=AGENT_PROVENANCE,
+            catalog=fence_skill("\n".join(lines)),
+        )
+
+    @property
+    def model_catalog(self) -> ModelCatalog:
+        """The loaded catalog, reloaded when its files change."""
+        self._reload_catalog_if_changed()
+        return self._model_catalog
+
+    @model_catalog.setter
+    def model_catalog(self, catalog: ModelCatalog) -> None:
+        self._set_model_catalog(catalog, catalog_signature(self.config))
+
+    def _reload_catalog_if_changed(self) -> None:
+        key = catalog_signature(self.config)
+        if key != self._model_catalog_key:
+            self._set_model_catalog(ModelCatalog.load(self.config), key)
+
+    def _set_model_catalog(self, catalog: ModelCatalog, key: tuple[Any, ...]) -> None:
+        self._model_catalog = catalog
+        self._model_catalog_key = key
+        if catalog.problems:
+            log.warning("model catalog problems: %s", "; ".join(catalog.problems))
+        # Cached clients may name a removed model or an old endpoint.
+        self._subagent_clients.clear()
+        self._summary_client = None
+        self._summary_client_resolved = False
+        for conv in getattr(self, "_conversations", {}).values():
+            if conv.model_id:
+                self._refresh_conversation_model(conv)
+        if getattr(self, "context", None) is not None:
+            self.context.summary_llm = self._resolve_summary_client()
+
+    def _refresh_conversation_model(self, conv: Conversation) -> None:
+        """Rebuild a live chat's catalog client after the catalog changed."""
+        try:
+            model = self._model_catalog.resolve(conv.model_id)
+        except CatalogError:
+            model = None
+        if model is not None and model.kind == "chat":
+            self._attach_model(conv, model)
+            return
+        log.warning(
+            "chat %s: model %r is no longer a usable chat model; using the default",
+            conv.chat_id,
+            conv.model_id,
+        )
+        conv.model_id = ""
+        conv.llm_client = None
+        conv.model_context = 0
+        conv.model_output = 0
+        self._restore_model(conv)
+
+    async def _run_subagent(
+        self,
+        spec: SubagentSpec,
+        task: str,
+        context: str,
+        ctx: ToolContext,
+    ) -> ToolResult:
+        """Run one subagent loop on its own model, or the chat's, in isolation."""
+        conv = self._conversations.get(ctx.chat_id) if ctx.chat_id is not None else None
+        client: LLMClient = (conv.llm_client if conv is not None else None) or self.llm
+        model_name = spec.model.strip()
+        if model_name:
+            # A changed catalog clears the cached clients before the lookup.
+            self._reload_catalog_if_changed()
+            client = self._subagent_clients.get(model_name)
+            if client is None:
+                client, error = self._named_model_client(model_name)
+                if client is None:
+                    return ToolResult.failure(
+                        f"Subagent {spec.name!r} cannot use model {model_name!r}: {error}",
+                        subagent=spec.name,
+                    )
+                self._subagent_clients[model_name] = client
+        return await run_subagent(
+            spec,
+            task,
+            context,
+            ctx,
+            registry=self.registry,
+            client=client,
+            max_iterations=(
+                spec.max_iterations
+                if spec.max_iterations is not None
+                else self.config.tools.subagent.max_iterations
+            ),
+        )
+
     def system_prompt(
         self,
         chat_id: int | str | None = None,
@@ -665,6 +863,7 @@ class Agent:
                 date=now.strftime("%d %B %Y"),
             ),
             TOOL_PREAMBLE.format(tools=self.registry.describe(available_only=True) or "_none_"),
+            self.subagents_prompt(),
             self.skills_prompt(),
             # The one part of the prompt that names its own frontend: Telegram
             # renders HTML, a terminal renders Markdown, and a terminal told to
@@ -700,6 +899,7 @@ class Agent:
         switches instead of inheriting the first client's format block. Left
         unset (``/context``, ``/reset``) it changes nothing.
         """
+        self._reload_catalog_if_changed()
         conv = self._conversations.get(chat_id)
         if conv is None:
             conv = Conversation(
@@ -732,6 +932,33 @@ class Agent:
         """
         return getattr(conv, "llm_client", None)
 
+    def _named_model_client(self, name: str) -> tuple[LLMClient | None, str]:
+        """Client for a model *name* outside a chat's own model, or an error.
+
+        A catalog id (``provider/model``, an alias, ``default``) builds from
+        the catalog like a ``/model`` switch does; a bare name the catalog
+        does not know runs on the configured ``[llm]`` endpoint. Returns
+        ``(client, "")`` on success, or ``(None, reason)`` when the name is
+        unusable — an unknown or ambiguous catalog entry, or a non-chat model.
+        """
+        catalog = self.model_catalog
+        try:
+            model = catalog.resolve(name)
+        except CatalogError as exc:
+            if "/" in name or name.lower() == "default" or isinstance(exc, AmbiguousModelError):
+                return None, str(exc)
+            log.info(
+                "model %r is not in the model catalog; using it on the configured endpoint",
+                name,
+            )
+            return OpenAICompatClient(replace(self.config.llm, model=name)), ""
+        if model.kind != "chat":
+            return None, f"{name!r} is a {model.kind} model, not a chat model"
+        return (
+            catalog.build_client(model, self.config.llm, vision=self._vision_client_for(model)),
+            "",
+        )
+
     def summary_client(self) -> LLMClient | None:
         """The client ``llm.summary_model`` names, built once, or None.
 
@@ -742,39 +969,26 @@ class Agent:
         own model, which is strictly better than failing the turn over a
         typo in a housekeeping setting.
         """
+        self._reload_catalog_if_changed()
         if self._summary_client_resolved:
             return self._summary_client
+        return self._resolve_summary_client()
+
+    def _resolve_summary_client(self) -> LLMClient | None:
         self._summary_client_resolved = True
         name = (self.config.llm.summary_model or "").strip()
         if not name:
             return None
-        try:
-            model = self.model_catalog.resolve(name)
-        except CatalogError:
-            model = None
-        if model is None:
-            if "/" in name or name.lower() == "default":
-                log.warning(
-                    "llm.summary_model %r did not resolve in the model catalog; the chat's "
-                    "own model will do the condensing",
-                    name,
-                )
-                return None
-            log.info(
-                "llm.summary_model %r is not in the model catalog; using it as a model "
-                "name on the configured endpoint",
-                name,
-            )
-            self._summary_client = OpenAICompatClient(replace(self.config.llm, model=name))
-        elif model.kind != "chat":
+        client, error = self._named_model_client(name)
+        if client is None:
             log.warning(
-                "llm.summary_model %r is a %s model, not a chat model; the chat's own "
-                "model will do the condensing",
+                "llm.summary_model %r did not resolve in the model catalog (%s); the "
+                "chat's own model will do the condensing",
                 name,
-                model.kind,
+                error,
             )
-        else:
-            self._summary_client = self.model_catalog.build_client(model, self.config.llm)
+            return None
+        self._summary_client = client
         return self._summary_client
 
     def _base_model(self) -> ModelInfo | None:
@@ -967,8 +1181,9 @@ class Agent:
         for the media tools, not for ``/model``.
         """
         current = self.model_of(chat_id)
-        default = self.model_catalog.default
-        if self.model_catalog.is_empty():
+        catalog = self.model_catalog
+        default = catalog.default
+        if catalog.is_empty():
             return [
                 "no model catalog found",
                 f"current model: {self.config.llm.model_of()} (from [llm] config)",
@@ -976,7 +1191,7 @@ class Agent:
                 ".models.json) to enable switching",
             ]
         lines = []
-        for model in self.model_catalog.list_models(kind="chat"):
+        for model in catalog.list_models(kind="chat"):
             marks = []
             if model.id == current:
                 marks.append("current")
@@ -986,15 +1201,15 @@ class Agent:
             size = f" · {model.context:,} ctx" if model.context else ""
             note = f" — {model.description}" if model.description else ""
             lines.append(f"{model.id}{mark} · {model.label}{size}{note}")
-        others = [m for m in self.model_catalog.list_models(kind=None) if m.kind != "chat"]
+        others = [m for m in catalog.list_models(kind=None) if m.kind != "chat"]
         if others:
             lines.append("")
             lines.append(
                 f"also in the catalog: {len(others)} non-chat model(s) — for the media tools, not /model"
             )
-        if self.model_catalog.problems:
+        if catalog.problems:
             lines.append("")
-            lines.append("catalog problems: " + "; ".join(self.model_catalog.problems))
+            lines.append("catalog problems: " + "; ".join(catalog.problems))
         return lines
 
     def _evict_quietest(self, *, keep: int | str) -> None:
@@ -1450,12 +1665,15 @@ class Agent:
                 or any(action.id == pending_id for action in conv.pending)
             ):
                 pending_id = uuid.uuid4().hex
+            continuation = exc.continuation if isinstance(exc, SubagentApproval) else None
             pending = PendingAction(
                 id=pending_id,
                 tool=exc.tool,
                 arguments=exc.arguments,
                 reason=exc.reason,
                 preview=exc.preview,
+                resume=continuation,
+                parent_call_id=call.id if continuation is not None else "",
             )
             conv.pending.append(pending)
             result.pending = list(conv.pending)
@@ -1479,7 +1697,7 @@ class Agent:
                 "role": "tool",
                 "tool_call_id": call.id,
                 "name": call.name,
-                "content": _tool_message_content(tool_result),
+                "content": tool_message_content(tool_result),
             }
         )
         # Messages the model asked to send right now, mid-turn (the `send`
@@ -1611,8 +1829,69 @@ class Agent:
         used: list[str] = []
         artifacts: list[Artifact] = []
         outcomes: list[tuple[PendingAction, str]] = []
-        reapproval: NeedsApproval | None = None
+        settled: list[PendingAction] = []
+        # An action that needs a new decision before the turn can go on: the
+        # raised approval, the paused child run to keep (if any), the parent
+        # call id, and the note put in the conversation for the owner.
+        followup: tuple[NeedsApproval, SubagentContinuation | None, str, str] | None = None
         for action in actions:
+            if action.resume is not None:
+                # A paused subagent: apply the decision to the child tool call,
+                # resume the child loop, and put its report in the waiting
+                # tool message so the main model reads it as the tool result.
+                try:
+                    if approved:
+                        log.info("owner approved %s: %s", action.tool, action.preview[:120])
+                        await self._step(
+                            hooks, "tool", self.registry.step_detail(action.tool, action.arguments)
+                        )
+                        try:
+                            tool_result = await self.registry.invoke_approved(action, ctx)
+                        except NeedsApproval as exc:
+                            log.info(
+                                "approved %s needs a fresh approval: %s", action.tool, exc.reason
+                            )
+                            followup = (
+                                exc,
+                                action.resume,
+                                action.parent_call_id,
+                                APPROVAL_CHANGED_NOTE,
+                            )
+                            break
+                        report = await action.resume.resume(
+                            approved=True, result=tool_result, refusal="", ctx=ctx
+                        )
+                    else:
+                        log.info(
+                            "%s declined %s: %s",
+                            "asker" if declined_by_asker else "owner",
+                            action.tool,
+                            action.preview[:120],
+                        )
+                        who = (
+                            "The person who asked withdrew"
+                            if declined_by_asker
+                            else "The owner declined"
+                        )
+                        refusal = (
+                            f"[{who} this one. Do not run it, and do not retry it in another form.]"
+                        )
+                        report = await action.resume.resume(
+                            approved=False, result=None, refusal=refusal, ctx=ctx
+                        )
+                except SubagentApproval as exc:
+                    followup = (
+                        exc,
+                        action.resume,
+                        action.parent_call_id,
+                        SUBAGENT_APPROVAL_NOTE,
+                    )
+                    break
+                self._apply_subagent_report(conv, action, report)
+                used.append("subagent")
+                artifacts.extend(report.artifacts)
+                settled.append(action)
+                continue
             if approved:
                 log.info("owner approved %s: %s", action.tool, action.preview[:120])
                 await self._step(
@@ -1629,8 +1908,8 @@ class Agent:
                     # but stay pending (another tap would re-run them) and the
                     # fresh approval never becomes a card. Settle what ran,
                     # queue the fresh request, and end the turn there.
-                    reapproval = exc
                     log.info("approved %s needs a fresh approval: %s", action.tool, exc.reason)
+                    followup = (exc, None, "", APPROVAL_CHANGED_NOTE)
                     break
                 outcomes.append(
                     (
@@ -1648,39 +1927,58 @@ class Agent:
                     action.tool,
                     action.preview[:120],
                 )
+            settled.append(action)
 
-        if reapproval is not None:
+        if followup is not None:
             # A fresh uuid4 cannot collide with the queue or with the Telegram
             # bulk sentinel "all" — the raised action's own id is retired with
             # the settled batch.
             pending_id = uuid.uuid4().hex
             # Every action through the one that raised is settled: the raised
             # one's approval is superseded by the fresh request below.
-            for done in actions[: len(outcomes) + 1]:
+            raised_action = actions[len(settled)]
+            for done in [*settled, raised_action]:
                 conv.pending = [p for p in conv.pending if p.id != done.id]
             for done_action, outcome in outcomes:
                 conv.messages.append({"role": "user", "content": outcome})
                 self.history.append(
                     conv.chat_id, "user", outcome, session=conv.session, tool=done_action.tool
                 )
+            declined_done = [action for action in settled if action.resume is None]
+            if not approved and declined_done:
+                who = "The person who asked withdrew" if declined_by_asker else "The owner declined"
+                outcome = (
+                    f"[{who} this one. Do not run it, and do not retry it in another form.]"
+                    if len(declined_done) == 1
+                    else (
+                        f"[{who} all {len(declined_done)} of these. "
+                        "Do not run them, and do not retry them in another form.]"
+                    )
+                )
+                conv.messages.append({"role": "user", "content": outcome})
+                self.history.append(
+                    conv.chat_id,
+                    "user",
+                    outcome,
+                    session=conv.session,
+                    tool=", ".join(dict.fromkeys(a.tool for a in declined_done)),
+                )
+            raised_exc, resume_state, parent_call_id, note = followup
             fresh = PendingAction(
                 id=pending_id,
-                tool=reapproval.tool,
-                arguments=reapproval.arguments,
-                reason=reapproval.reason,
-                preview=reapproval.preview,
+                tool=raised_exc.tool,
+                arguments=raised_exc.arguments,
+                reason=raised_exc.reason,
+                preview=raised_exc.preview,
+                resume=resume_state,
+                parent_call_id=parent_call_id,
             )
             conv.pending.append(fresh)
-            note = (
-                "[The owner approved this run, but what it would write changed "
-                "since the approval was captured, so the owner is asked again "
-                "below.]"
-            )
             conv.messages.append({"role": "user", "content": note})
             self.history.append(
-                conv.chat_id, "user", note, session=conv.session, tool=reapproval.tool
+                conv.chat_id, "user", note, session=conv.session, tool=raised_exc.tool
             )
-            return TurnResult(pending=list(conv.pending), tools_used=used)
+            return TurnResult(pending=list(conv.pending), tools_used=used, artifacts=artifacts)
 
         for action in actions:
             conv.pending = [p for p in conv.pending if p.id != action.id]
@@ -1692,24 +1990,28 @@ class Agent:
                 )
         else:
             # One note for the whole refusal: repeating it per action would let
-            # a batch decline read as several separate decisions.
-            who = "The person who asked withdrew" if declined_by_asker else "The owner declined"
-            outcome = (
-                f"[{who} this one. Do not run it, and do not retry it in another form.]"
-                if len(actions) == 1
-                else (
-                    f"[{who} all {len(actions)} of these. "
-                    "Do not run them, and do not retry them in another form.]"
+            # a batch decline read as several separate decisions. A paused
+            # subagent already received its own refusal note inside the child
+            # loop, so only ordinary declined actions get this note.
+            declined_plain = [action for action in actions if action.resume is None]
+            if declined_plain:
+                who = "The person who asked withdrew" if declined_by_asker else "The owner declined"
+                outcome = (
+                    f"[{who} this one. Do not run it, and do not retry it in another form.]"
+                    if len(declined_plain) == 1
+                    else (
+                        f"[{who} all {len(declined_plain)} of these. "
+                        "Do not run them, and do not retry them in another form.]"
+                    )
                 )
-            )
-            conv.messages.append({"role": "user", "content": outcome})
-            self.history.append(
-                conv.chat_id,
-                "user",
-                outcome,
-                session=conv.session,
-                tool=", ".join(dict.fromkeys(action.tool for action in actions)),
-            )
+                conv.messages.append({"role": "user", "content": outcome})
+                self.history.append(
+                    conv.chat_id,
+                    "user",
+                    outcome,
+                    session=conv.session,
+                    tool=", ".join(dict.fromkeys(action.tool for action in declined_plain)),
+                )
 
         resumed = await self._loop(conv, ctx, tools_used=used, hooks=hooks)
         if artifacts:
@@ -1719,6 +2021,43 @@ class Agent:
             # in before handing the turn back to the presentation layer.
             resumed.artifacts.extend(artifacts)
         return resumed
+
+    def _apply_subagent_report(
+        self,
+        conv: Conversation,
+        action: PendingAction,
+        report: ToolResult,
+    ) -> None:
+        """Put a resumed subagent's report where the main model will read it.
+
+        A model-driven ``subagent`` call left a waiting ``role: "tool"``
+        message paired with that call; the report replaces its content so the
+        main conversation stays valid and the model gets the report as the
+        tool result. A direct ``run_tool`` call has no such message, so the
+        report lands as a user message instead.
+        """
+        content = tool_message_content(report)
+        if action.parent_call_id:
+            for message in reversed(conv.messages):
+                if (
+                    message.get("role") == "tool"
+                    and message.get("tool_call_id") == action.parent_call_id
+                    and message.get("name") in ("subagent", "spawn_agents")
+                ):
+                    tool_name = str(message.get("name"))
+                    message["content"] = content
+                    self.history.append(
+                        conv.chat_id,
+                        "tool",
+                        f"{tool_name}: {report.summary}",
+                        session=conv.session,
+                        tool=tool_name,
+                    )
+                    return
+        conv.messages.append({"role": "user", "content": report.text})
+        self.history.append(
+            conv.chat_id, "user", report.text, session=conv.session, tool="subagent"
+        )
 
     # -- direct invocation (one tool outside the model loop) ---------------- #
 
@@ -1747,12 +2086,14 @@ class Agent:
         try:
             tool_result = await self.registry.invoke(tool, arguments, ctx)
         except NeedsApproval as exc:
+            continuation = exc.continuation if isinstance(exc, SubagentApproval) else None
             pending = PendingAction(
                 id=uuid.uuid4().hex,
                 tool=exc.tool,
                 arguments=exc.arguments,
                 reason=exc.reason,
                 preview=exc.preview,
+                resume=continuation,
             )
             conv.pending.append(pending)
             self.history.append(
@@ -1784,13 +2125,10 @@ class Agent:
         notes = [self.personality.reload()]
         scopes = self.memory.reload()
         notes.append(f"memory reloaded ({scopes} scope(s) in use)")
-        # The catalog too: /model resolves against the instance loaded at
-        # startup, so an edited models.json otherwise needs a restart to
-        # take. Live conversations keep their attached client — a switch
-        # applies from the next /model, like any other live config change.
+        # The catalog too: /reload forces a fresh read even when the files'
+        # signature did not change, so a bad parse can be retried. The setter
+        # also rebuilds cached clients for the new catalog.
         catalog = ModelCatalog.load(self.config)
-        if catalog.problems:
-            log.warning("model catalog problems: %s", "; ".join(catalog.problems))
         self.model_catalog = catalog
         notes.append(f"model catalog reloaded ({len(catalog.list_models(kind=None))} model(s))")
         for chat_id, conv in self._conversations.items():
@@ -1801,26 +2139,6 @@ class Agent:
             self._refresh_system_prompt(conv)
             self.history.append(chat_id, "system", "reloaded personality and memory")
         return notes
-
-
-def _tool_message_content(tool_result: Any) -> str | list[dict[str, Any]]:
-    """The ``role: "tool"`` message body for *tool_result*.
-
-    Plain text for the ordinary result. When the tool attached images the
-    body becomes a multimodal content array — text first, then the images —
-    which the LLM client routes to the configured vision model, exactly the
-    shape and path an owner-sent photo already takes. Tools are told to keep
-    :attr:`~lumi.tools.base.ToolResult.images` for things the model must
-    *look at*; everything else belongs in the text.
-    """
-    if not tool_result.images:
-        return tool_result.for_model()
-    content: list[dict[str, Any]] = [{"type": "text", "text": tool_result.for_model()}]
-    content.extend(
-        {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}}
-        for mime, data in tool_result.images
-    )
-    return content
 
 
 def _assistant_message(reply: LLMReply) -> dict[str, Any]:

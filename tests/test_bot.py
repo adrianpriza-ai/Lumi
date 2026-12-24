@@ -3978,6 +3978,10 @@ def test_step_labels_read_the_way_the_owner_sees_them() -> None:
     assert step_label("tool", "web.search") == "🌐 Web Search"
     assert step_label("tool", "web.fetch") == "🌐 Web Fetch"
     assert step_label("tool", "web") == "🌐 Web"  # action unknown
+    assert step_label("tool", "subagent") == "🤖 Subagent"
+    assert step_label("tool", "subagent.explore find it") == "🤖 Subagent explore find it"
+    assert step_label("tool", "spawn_agents") == "🐝 Swarm"
+    assert step_label("tool", "spawn_agents explore, research") == "🐝 Swarm explore, research"
     assert step_label("tool", "brand_new_tool") == "🔧 brand_new_tool"
     assert step_label("thinking") == "🧠 Thinking"
 

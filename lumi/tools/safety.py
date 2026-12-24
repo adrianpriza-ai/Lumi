@@ -508,7 +508,9 @@ PROTECTED_PROJECT_PATHS: frozenset[tuple[str, ...]] = frozenset(
 #: silent write would be a persistent prompt-injection sink. Skills are the
 #: model's to maintain, so the first write asks instead of being refused.
 #: PERSONALITY.md is the same shape at the project root. See tools/skills.py.
-APPROVAL_SUBPATHS: frozenset[tuple[str, ...]] = frozenset({("data", "skills"), ("PERSONALITY.md",)})
+APPROVAL_SUBPATHS: frozenset[tuple[str, ...]] = frozenset(
+    {("data", "skills"), ("data", "agents"), ("PERSONALITY.md",)}
+)
 
 #: Files whose *contents* are credentials. The write guards above protect
 #: files because changing them changes what the machine does; this list
@@ -2405,8 +2407,8 @@ def _approval_project_path(path: Path, project_root: Path | None) -> str | None:
     """The approval directory inside the project that *path* sits under, if any.
 
     Same resolution rule as :func:`_protected_project_path`, but matching a
-    prefix rather than one exact file: anything under ``data/skills`` is a
-    skill file or a file that skill will point at.
+    prefix rather than one exact file: anything under ``data/skills`` or
+    ``data/agents`` is a skill or agent definition file, or a file it points at.
     """
     if project_root is None:
         return None

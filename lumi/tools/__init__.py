@@ -28,6 +28,7 @@ from .registry import ToolRegistry
 from .send import SendTool
 from .shell import ShellTool
 from .skills import SkillsTool
+from .subagent import SpawnAgentsTool, SubagentTool
 from .web import WebTool
 
 log = get_logger(__name__)
@@ -59,6 +60,8 @@ def build_registry(config: Config, memory: MemoryStore) -> ToolRegistry:
         "image_gen": lambda: ImageGenTool(config),
         "send": lambda: SendTool(config),
         "skills": lambda: SkillsTool(config),
+        "subagent": lambda: SubagentTool(config),
+        "spawn_agents": lambda: SpawnAgentsTool(config),
     }
 
     for name, factory in candidates.items():
@@ -104,5 +107,7 @@ __all__ = [
     "ImageGenTool",
     "SendTool",
     "SkillsTool",
+    "SubagentTool",
+    "SpawnAgentsTool",
     "build_registry",
 ]

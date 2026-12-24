@@ -1697,6 +1697,59 @@ async def test_a_reapproval_mid_batch_settles_what_ran(config, monkeypatch) -> N
     assert any("asked again" in note for note in notes), "the fresh ask is explained"
 
 
+async def test_a_reapproval_mid_batch_keeps_artifacts_of_settled_actions(
+    config, monkeypatch
+) -> None:
+    """When a batch stops on a fresh approval, artifacts from the actions that
+    already settled must still be returned — the bot delivers them even though
+    the turn ends with a pending card."""
+    from pathlib import Path
+
+    from lumi.artifacts import Artifact
+    from lumi.tools import NeedsApproval
+    from lumi.tools.base import ToolResult
+
+    agent = make_agent(
+        config,
+        [
+            make_reply(
+                "",
+                [
+                    ("c1", "run_shell", {"command": "rm one.txt"}),
+                    ("c2", "run_shell", {"command": "rm two.txt"}),
+                ],
+            )
+        ],
+    )
+    batch = await agent.handle(CHAT, "clean both up")
+    assert len(batch.pending) == 2
+    artifact = Artifact(
+        path="report.csv", absolute=Path("/tmp/report.csv"), size=42, mime="text/csv"
+    )
+    calls = 0
+
+    async def settles_then_reasks(pending, ctx):
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise NeedsApproval(
+                tool=pending.tool,
+                arguments=pending.arguments,
+                reason="changed since this overwrite was approved",
+                preview=pending.preview,
+            )
+        return ToolResult(text="removed one", summary="removed one", artifacts=[artifact])
+
+    monkeypatch.setattr(agent.registry, "invoke_approved", settles_then_reasks)
+
+    second = await agent.resolve_all(CHAT, [p.id for p in batch.pending], approved=True)
+
+    assert len(second.pending) == 1, "the turn stopped on the fresh approval"
+    assert second.artifacts == [artifact], (
+        "the artifact from the action that settled before the stop is kept"
+    )
+
+
 # --------------------------------------------------------------------------- #
 # the model catalog: per-chat switching
 # --------------------------------------------------------------------------- #
@@ -1704,9 +1757,8 @@ async def test_a_reapproval_mid_batch_settles_what_ran(config, monkeypatch) -> N
 
 def write_catalog(config, default: str = "", extra: dict | None = None) -> None:
     """Write the project's catalog: one provider with a small chat model and a
-    vision one, plus whatever a test adds. It must run before the agent is
-    built — the catalog loads in ``Agent.__init__`` — and it hides at the
-    project root because literal API keys live in the real one."""
+    vision one, plus whatever a test adds. It hides at the project root
+    because literal API keys live in the real one."""
     models: dict = {
         "mini": {
             "name": "Mini",
@@ -1928,6 +1980,19 @@ def test_a_switched_chat_sizes_the_memory_block_for_its_own_window(config) -> No
     assert agent.memory_limit() == agent.context.memory_limit()
 
 
+def test_catalog_edits_reload_without_the_reload_command(config) -> None:
+    """An edited models.json reaches the next lookup with no command and no
+    restart: the catalog reloads when its files change."""
+    write_catalog(config)
+    agent = make_agent(config, [])
+    with pytest.raises(CatalogError):
+        agent.model_catalog.resolve("zen/extra")
+
+    write_catalog(config, extra={"extra": {"name": "Extra", "kind": "chat"}})
+
+    assert agent.model_catalog.resolve("zen/extra").kind == "chat"
+
+
 def test_reload_picks_up_catalog_edits(config) -> None:
     """``/reload`` rebuilds the catalog, so an edited models.json reaches
     /model without a restart — the command re-reads config-driven state."""
@@ -1941,6 +2006,60 @@ def test_reload_picks_up_catalog_edits(config) -> None:
 
     assert any("model catalog" in note for note in notes)
     assert agent.model_catalog.resolve("zen/extra").kind == "chat"
+
+
+def test_removing_a_catalog_file_empties_the_catalog(config) -> None:
+    write_catalog(config)
+    agent = make_agent(config, [])
+    assert agent.model_catalog.resolve("zen/mini").id == "zen/mini"
+
+    (config.root / ".models.json").unlink()
+
+    assert agent.model_catalog.is_empty()
+
+
+def test_catalog_edits_refresh_the_summary_client(config, monkeypatch) -> None:
+    write_catalog(config)
+    config.llm.summary_model = "zen/mini"
+    agent = make_agent(config, [])
+    built: list[str] = []
+
+    def fake_build(self, model, base, vision=None):
+        built.append(model.id)
+        return FakeLLM([])
+
+    monkeypatch.setattr(type(agent.model_catalog), "build_client", fake_build)
+    first = agent.summary_client()
+    assert first is not None
+    assert built == []
+
+    write_catalog(config, extra={"extra": {"name": "Extra", "kind": "chat"}})
+    second = agent.summary_client()
+
+    assert second is not None and second is not first
+    assert built == ["zen/mini"]
+    assert agent.context.summary_llm is second
+
+
+async def test_catalog_edits_refresh_a_live_chats_model_client(config, monkeypatch) -> None:
+    write_catalog(config)
+    agent = make_agent(config, [])
+    built: list[str] = []
+
+    def fake_build(self, model, base, vision=None):
+        built.append(model.id)
+        return FakeLLM([make_reply(f"reply {len(built)}")])
+
+    agent.conversation(CHAT)
+    monkeypatch.setattr(type(agent.model_catalog), "build_client", fake_build)
+    agent.set_model(CHAT, "zen/mini")
+    assert built == ["zen/mini"]
+
+    write_catalog(config, extra={"extra": {"name": "Extra", "kind": "chat"}})
+    result = await agent.handle(CHAT, "hello")
+
+    assert result.text == "reply 2"
+    assert built == ["zen/mini", "zen/mini"]
 
 
 async def test_agent_switches_to_safe_mode_on_security_rejection(config) -> None:
